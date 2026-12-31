@@ -1,0 +1,638 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+use crate::corpus::PretrainedEntry;
+use crate::tokenizer::{
+    content_tokens, extract_terms_and_bigrams, tokenize, tokenize_preserving_sentences,
+};
+
+const CHECKPOINT_HEADER: &str = "GRAPH_CHAT_MODEL\t1";
+
+/// A document stored in the local pretrained retrieval model.
+#[derive(Debug, Clone)]
+pub struct PretrainedDoc {
+    pub topic: String,
+    pub tags: Vec<String>,
+    pub text: String,
+    pub tokens: Vec<String>,
+}
+
+/// Pure-Rust offline statistical model combining BM25/TF-IDF retrieval
+/// with a trigram-to-bigram backoff language generator.
+#[derive(Debug, Clone, Default)]
+pub struct LocalModel {
+    docs: Vec<PretrainedDoc>,
+    doc_freq: HashMap<String, usize>,
+    idf: HashMap<String, f64>,
+    bigrams: HashMap<String, HashMap<String, u64>>,
+    trigrams: HashMap<String, HashMap<String, u64>>,
+    vocab: HashSet<String>,
+    trained_docs: usize,
+    avg_doc_len: f64,
+}
+
+impl LocalModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn docs(&self) -> &[PretrainedDoc] {
+        &self.docs
+    }
+
+    pub fn train_from_entries(&mut self, entries: &[PretrainedEntry]) {
+        for entry in entries {
+            let tags: Vec<String> = entry.tags.iter().map(|t| (*t).to_string()).collect();
+            self.add_doc(entry.topic, tags, entry.text);
+        }
+        self.finalize_idf();
+    }
+
+    pub fn train_from_text(&mut self, topic: &str, text: &str) {
+        let text_clean = text.trim();
+        if text_clean.is_empty() {
+            return;
+        }
+        let topic_clean = if topic.trim().is_empty() {
+            "custom"
+        } else {
+            topic.trim()
+        };
+        let tags = vec![topic_clean.to_lowercase()];
+        self.add_doc(topic_clean, tags, text_clean);
+        self.finalize_idf();
+    }
+
+    fn add_doc(&mut self, topic: &str, tags: Vec<String>, text: &str) {
+        let text_clean = text.trim();
+        if text_clean.is_empty() {
+            return;
+        }
+
+        let tokens = content_tokens(text_clean);
+        let mut unique_doc_terms: HashSet<String> = HashSet::new();
+        for tok in &tokens {
+            if unique_doc_terms.insert(tok.clone()) {
+                *self.doc_freq.entry(tok.clone()).or_insert(0) += 1;
+            }
+        }
+
+        for sent in tokenize_preserving_sentences(text_clean) {
+            for tok in &sent {
+                self.vocab.insert(tok.clone());
+            }
+            for w in sent.windows(2) {
+                let entry = self.bigrams.entry(w[0].clone()).or_default();
+                *entry.entry(w[1].clone()).or_insert(0) += 1;
+            }
+            for w in sent.windows(3) {
+                let key = format!("{} {}", w[0], w[1]);
+                let entry = self.trigrams.entry(key).or_default();
+                *entry.entry(w[2].clone()).or_insert(0) += 1;
+            }
+        }
+
+        for tok in &tokens {
+            self.vocab.insert(tok.clone());
+        }
+
+        self.docs.push(PretrainedDoc {
+            topic: topic.to_string(),
+            tags,
+            text: text_clean.to_string(),
+            tokens,
+        });
+        self.trained_docs = self.docs.len();
+    }
+
+    /// Computes smoothed BM25/TF-IDF inverse document frequency: `ln((N + 1) / (df + 1)) + 1`.
+    pub fn finalize_idf(&mut self) {
+        let n = self.docs.len() as f64;
+        self.idf.clear();
+        for (term, &df) in &self.doc_freq {
+            let val = ((n + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+            self.idf.insert(term.clone(), val);
+        }
+
+        if self.docs.is_empty() {
+            self.avg_doc_len = 1.0;
+        } else {
+            let total_len: usize = self.docs.iter().map(|d| d.tokens.len()).sum();
+            self.avg_doc_len = (total_len as f64 / n).max(1.0);
+        }
+        self.trained_docs = self.docs.len();
+    }
+
+    /// Scores documents against `query` using BM25-inspired TF-IDF plus topic/tag boosts
+    /// and bigram overlap, returning up to `top_k` results sorted descending by score.
+    pub fn score_query(&self, query: &str, top_k: usize) -> Vec<(f64, &PretrainedDoc)> {
+        if top_k == 0 || self.docs.is_empty() || query.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let mut q_terms = content_tokens(query);
+        if q_terms.is_empty() {
+            q_terms = tokenize(query);
+        }
+        if q_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let unique_q_terms: Vec<String> = {
+            let mut seen = HashSet::new();
+            q_terms
+                .into_iter()
+                .filter(|t| seen.insert(t.clone()))
+                .collect()
+        };
+        let q_term_set: HashSet<&str> = unique_q_terms.iter().map(|s| s.as_str()).collect();
+        let q_raw_set: HashSet<String> = tokenize(query).into_iter().collect();
+        let q_bigrams: HashSet<String> = extract_terms_and_bigrams(query)
+            .into_iter()
+            .filter(|t| t.contains('_'))
+            .collect();
+
+        let n = self.docs.len() as f64;
+        let default_idf = (n + 1.0).ln() + 1.0;
+        let k1 = 1.2_f64;
+        let b = 0.75_f64;
+        let avgdl = self.avg_doc_len.max(1.0);
+
+        let mut scored: Vec<(f64, usize, &PretrainedDoc)> = Vec::new();
+
+        for (idx, doc) in self.docs.iter().enumerate() {
+            let mut tf_map: HashMap<&str, usize> = HashMap::new();
+            for tok in &doc.tokens {
+                *tf_map.entry(tok.as_str()).or_insert(0) += 1;
+            }
+            let dl = doc.tokens.len() as f64;
+
+            let mut score = 0.0_f64;
+            for q in &unique_q_terms {
+                if let Some(&tf_raw) = tf_map.get(q.as_str()) {
+                    let tf = tf_raw as f64;
+                    let idf = self.idf.get(q).copied().unwrap_or(default_idf);
+                    let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
+                    score += idf * (tf * (k1 + 1.0)) / denom.max(1e-9);
+                }
+            }
+
+            // Topic boost
+            let topic_tokens = tokenize(&doc.topic);
+            let mut topic_matches = 0usize;
+            for tt in &topic_tokens {
+                if q_term_set.contains(tt.as_str()) || (topic_tokens.len() == 1 && q_raw_set.contains(tt)) {
+                    topic_matches += 1;
+                }
+            }
+            if topic_matches > 0 {
+                score += (topic_matches.min(2) as f64) * 1.1;
+            }
+
+            // Tag boost
+            let mut tag_boost = 0.0_f64;
+            for tag in &doc.tags {
+                let tag_lower = tag.to_lowercase();
+                if q_term_set.contains(tag_lower.as_str()) || q_raw_set.contains(&tag_lower) {
+                    tag_boost += 0.8;
+                } else {
+                    let tag_toks = tokenize(&tag_lower);
+                    if !tag_toks.is_empty() && tag_toks.iter().all(|tt| q_raw_set.contains(tt)) {
+                        tag_boost += 0.9;
+                    }
+                }
+            }
+            score += tag_boost.min(2.4);
+
+            // Bigram overlap boost
+            if !q_bigrams.is_empty() {
+                let doc_bigrams: HashSet<String> = extract_terms_and_bigrams(&doc.text)
+                    .into_iter()
+                    .filter(|t| t.contains('_'))
+                    .collect();
+                let mut bg_matches = 0usize;
+                for bg in &q_bigrams {
+                    if doc_bigrams.contains(bg) {
+                        bg_matches += 1;
+                    }
+                }
+                if bg_matches > 0 {
+                    score += (bg_matches.min(4) as f64) * 0.75;
+                }
+            }
+
+            if score > 0.0 {
+                scored.push((score, idx, doc));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        scored
+            .into_iter()
+            .take(top_k)
+            .map(|(s, _, d)| (s, d))
+            .collect()
+    }
+
+    /// Generates a local deterministic continuation using trigram-to-bigram backoff
+    /// with seeded `xorshift64` sampling.
+    pub fn generate_continuation(&self, seed: &str, max_tokens: usize, seed_rng: u64) -> String {
+        if max_tokens == 0 {
+            return String::new();
+        }
+
+        let mut out = tokenize(seed);
+        if self.bigrams.is_empty() {
+            return out.join(" ");
+        }
+
+        let mut state = if seed_rng == 0 {
+            0x9E37_79B9_7F4A_7C15_u64
+        } else {
+            seed_rng
+        };
+
+        if out.is_empty() {
+            let mut keys: Vec<&String> = self.bigrams.keys().collect();
+            keys.sort();
+            let idx = (xorshift64(&mut state) as usize) % keys.len();
+            out.push(keys[idx].clone());
+        }
+
+        let mut generated = 0usize;
+        while generated < max_tokens {
+            let mut next_tok: Option<String> = None;
+
+            if out.len() >= 2 {
+                let tri_key = format!("{} {}", out[out.len() - 2], out[out.len() - 1]);
+                if let Some(cands) = self.trigrams.get(&tri_key) {
+                    next_tok = sample_weighted(cands, &mut state);
+                }
+            }
+
+            if next_tok.is_none() {
+                if let Some(last) = out.last() {
+                    if let Some(cands) = self.bigrams.get(last) {
+                        next_tok = sample_weighted(cands, &mut state);
+                    }
+                }
+            }
+
+            match next_tok {
+                Some(tok) => {
+                    // Stop if we start repeating a trivial immediate loop after producing some output.
+                    if generated >= 2
+                        && out.len() >= 2
+                        && out[out.len() - 1] == tok
+                        && out[out.len() - 2] == tok
+                    {
+                        break;
+                    }
+                    out.push(tok);
+                    generated += 1;
+                }
+                None => break,
+            }
+        }
+
+        out.join(" ")
+    }
+
+    /// Saves the model state to a lossless escaped line-based text checkpoint.
+    pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let file = File::create(path)?;
+        let mut w = BufWriter::new(file);
+        writeln!(w, "{}", CHECKPOINT_HEADER)?;
+
+        for doc in &self.docs {
+            writeln!(w, "DOC\t{}\t{}", escape_field(&doc.topic), escape_field(&doc.text))?;
+            for tag in &doc.tags {
+                writeln!(w, "TAG\t{}", escape_field(tag))?;
+            }
+        }
+
+        let mut df_keys: Vec<&String> = self.doc_freq.keys().collect();
+        df_keys.sort();
+        for term in df_keys {
+            let count = self.doc_freq[term];
+            writeln!(w, "DF\t{}\t{}", escape_field(term), count)?;
+        }
+
+        let mut vocab_keys: Vec<&String> = self.vocab.iter().collect();
+        vocab_keys.sort();
+        for term in vocab_keys {
+            writeln!(w, "VOCAB\t{}", escape_field(term))?;
+        }
+
+        let mut bg_keys: Vec<&String> = self.bigrams.keys().collect();
+        bg_keys.sort();
+        for w1 in bg_keys {
+            let inner = &self.bigrams[w1];
+            let mut next_keys: Vec<&String> = inner.keys().collect();
+            next_keys.sort();
+            for w2 in next_keys {
+                writeln!(
+                    w,
+                    "BG\t{}\t{}\t{}",
+                    escape_field(w1),
+                    escape_field(w2),
+                    inner[w2]
+                )?;
+            }
+        }
+
+        let mut tg_keys: Vec<&String> = self.trigrams.keys().collect();
+        tg_keys.sort();
+        for ctx in tg_keys {
+            let (w1, w2) = ctx.split_once(' ').unwrap_or((ctx.as_str(), ""));
+            let inner = &self.trigrams[ctx];
+            let mut next_keys: Vec<&String> = inner.keys().collect();
+            next_keys.sort();
+            for w3 in next_keys {
+                writeln!(
+                    w,
+                    "TG\t{}\t{}\t{}\t{}",
+                    escape_field(w1),
+                    escape_field(w2),
+                    escape_field(w3),
+                    inner[w3]
+                )?;
+            }
+        }
+
+        w.flush()
+    }
+
+    /// Loads a model checkpoint created by [`LocalModel::save_to_file`].
+    pub fn load_from_file(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut lines = reader.lines();
+
+        let header = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty model checkpoint"))??;
+        if header != CHECKPOINT_HEADER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected model checkpoint header: {}", header),
+            ));
+        }
+
+        let mut model = LocalModel::new();
+
+        for (line_idx, line_res) in lines.enumerate() {
+            let line = line_res?;
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            let line_no = line_idx + 2;
+            match parts[0] {
+                "DOC" if parts.len() == 3 => {
+                    let topic = unescape_field(parts[1])?;
+                    let text = unescape_field(parts[2])?;
+                    let tokens = content_tokens(&text);
+                    model.docs.push(PretrainedDoc {
+                        topic,
+                        tags: Vec::new(),
+                        text,
+                        tokens,
+                    });
+                }
+                "TAG" if parts.len() == 2 => {
+                    let tag = unescape_field(parts[1])?;
+                    if let Some(last) = model.docs.last_mut() {
+                        last.tags.push(tag);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("TAG before DOC at line {}", line_no),
+                        ));
+                    }
+                }
+                "DF" if parts.len() == 3 => {
+                    let term = unescape_field(parts[1])?;
+                    let count: usize = parts[2].parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid DF count at line {}", line_no),
+                        )
+                    })?;
+                    model.doc_freq.insert(term, count);
+                }
+                "VOCAB" if parts.len() == 2 => {
+                    let term = unescape_field(parts[1])?;
+                    model.vocab.insert(term);
+                }
+                "BG" if parts.len() == 4 => {
+                    let w1 = unescape_field(parts[1])?;
+                    let w2 = unescape_field(parts[2])?;
+                    let count: u64 = parts[3].parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid BG count at line {}", line_no),
+                        )
+                    })?;
+                    model.bigrams.entry(w1).or_default().insert(w2, count);
+                }
+                "TG" if parts.len() == 5 => {
+                    let w1 = unescape_field(parts[1])?;
+                    let w2 = unescape_field(parts[2])?;
+                    let w3 = unescape_field(parts[3])?;
+                    let count: u64 = parts[4].parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid TG count at line {}", line_no),
+                        )
+                    })?;
+                    let key = format!("{} {}", w1, w2);
+                    model.trigrams.entry(key).or_default().insert(w3, count);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("malformed model checkpoint record at line {}", line_no),
+                    ));
+                }
+            }
+        }
+
+        model.trained_docs = model.docs.len();
+        model.finalize_idf();
+        Ok(model)
+    }
+
+    pub fn summary(&self) -> String {
+        let bigram_edges: usize = self.bigrams.values().map(|m| m.len()).sum();
+        let trigram_edges: usize = self.trigrams.values().map(|m| m.len()).sum();
+        format!(
+            "LocalModel: {} docs | {} vocab | {} bigrams | {} trigrams",
+            self.trained_docs,
+            self.vocab.len(),
+            bigram_edges,
+            trigram_edges
+        )
+    }
+}
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn sample_weighted(candidates: &HashMap<String, u64>, state: &mut u64) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<(&String, u64)> = candidates.iter().map(|(k, &v)| (k, v)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked.truncate(8);
+
+    let total: u64 = ranked.iter().map(|(_, c)| *c).sum();
+    if total == 0 {
+        return None;
+    }
+
+    let mut pick = xorshift64(state) % total;
+    for (word, count) in ranked {
+        if pick < count {
+            return Some(word.clone());
+        }
+        pick -= count;
+    }
+    None
+}
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_field(s: &str) -> io::Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid escape sequence \\{}", other),
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing backslash in checkpoint field",
+                    ));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::default_corpus;
+
+    #[test]
+    fn trains_and_scores_relevant_docs() {
+        let mut model = LocalModel::new();
+        model.train_from_entries(&default_corpus());
+
+        assert!(model.docs().len() >= 40);
+        let hits = model.score_query("mara voss lantern and anchor tavern", 3);
+        assert!(!hits.is_empty());
+        assert!(hits[0].1.text.to_lowercase().contains("tavern"));
+    }
+
+    #[test]
+    fn incremental_text_training_updates_idf_and_retrieval() {
+        let mut model = LocalModel::new();
+        model.train_from_text("lore", "The Glass Citadel rests atop a dormant volcano rim.");
+        model.train_from_text("npc", "Captain Mireille commands the harbor lighthouse watch.");
+
+        let hits = model.score_query("dormant volcano citadel", 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.topic, "lore");
+        assert!(model.summary().contains("2 docs"));
+    }
+
+    #[test]
+    fn deterministic_continuation_generation() {
+        let mut model = LocalModel::new();
+        model.train_from_entries(&default_corpus());
+
+        let a = model.generate_continuation("the lantern", 10, 42);
+        let b = model.generate_continuation("the lantern", 10, 42);
+        assert_eq!(a, b);
+        assert!(a.starts_with("the lantern"));
+        assert!(a.split_whitespace().count() > 2);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_is_lossless() {
+        let mut model = LocalModel::new();
+        model.train_from_text(
+            "edge\tcases",
+            "Line one\\with slash\nLine two\twith tab and punctuation!",
+        );
+        model.train_from_text("rust", "Ownership guarantees memory safety without a GC.");
+
+        let path = std::env::temp_dir().join(format!(
+            "graph_chat_rs_model_test_{}.ckpt",
+            std::process::id()
+        ));
+        model.save_to_file(&path).expect("save should succeed");
+        let loaded = LocalModel::load_from_file(&path).expect("load should succeed");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.docs().len(), model.docs().len());
+        assert_eq!(loaded.docs()[0].topic, "edge\tcases");
+        assert_eq!(
+            loaded.docs()[0].text,
+            "Line one\\with slash\nLine two\twith tab and punctuation!"
+        );
+        assert_eq!(loaded.summary(), model.summary());
+        assert_eq!(
+            loaded.generate_continuation("ownership guarantees", 6, 7),
+            model.generate_continuation("ownership guarantees", 6, 7)
+        );
+    }
+}

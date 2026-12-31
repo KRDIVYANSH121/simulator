@@ -1,0 +1,1748 @@
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+
+use crate::corpus::{default_corpus, load_custom_corpus};
+use crate::memory::{EdgeKind, KnowledgeGraph, NodeKind};
+use crate::model::LocalModel;
+use crate::tokenizer::{content_tokens, cosine_tf_similarity, jaccard_similarity, tokenize};
+
+const FALLBACK_MARKER: &str = "strong match in my offline";
+
+/// Structured output returned by [`ChatbotEngine::respond`].
+#[derive(Debug, Clone)]
+pub struct ChatResponse {
+    pub reply: String,
+    pub sources: Vec<String>,
+    pub graph_hits: usize,
+    pub confidence: f64,
+    pub mode: &'static str,
+}
+
+/// Hybrid offline roleplay simulator and narrator combining a local BM25/TF-IDF +
+/// n-gram model with a persistent spreading-activation knowledge graph.
+pub struct ChatbotEngine {
+    pub model: LocalModel,
+    pub graph: KnowledgeGraph,
+    pub last_turn_id: Option<u64>,
+    pub turn_counter: u64,
+}
+
+struct RankedCandidate {
+    score: f64,
+    coverage: f64,
+    text: String,
+    tokens: Vec<String>,
+    source: String,
+    from_graph: bool,
+    from_model: bool,
+    user_memory: bool,
+    node_id: Option<u64>,
+}
+
+impl ChatbotEngine {
+    pub fn new(model: LocalModel, graph: KnowledgeGraph) -> Self {
+        Self {
+            model,
+            graph,
+            last_turn_id: None,
+            turn_counter: 0,
+        }
+    }
+
+    /// Initializes an engine trained on the built-in offline RP world lore corpus
+    /// and seeded into the graph.
+    pub fn from_builtin() -> Self {
+        let mut model = LocalModel::new();
+        model.train_from_entries(&default_corpus());
+        let graph = KnowledgeGraph::new();
+        let mut engine = Self::new(model, graph);
+        engine.seed_graph_from_model();
+        engine
+    }
+
+    /// Idempotently populates Topic nodes, Fact nodes, and `PartOf`/`Mentions` edges
+    /// from the documents stored in `self.model`.
+    pub fn seed_graph_from_model(&mut self) {
+        let docs: Vec<(String, Vec<String>, String)> = self
+            .model
+            .docs()
+            .iter()
+            .map(|d| (d.topic.clone(), d.tags.clone(), d.text.clone()))
+            .collect();
+
+        for (topic, tags, text) in docs {
+            let topic_id = self.graph.add_node(
+                NodeKind::Topic,
+                &topic,
+                &format!("Topic: {}", topic),
+                1.5,
+                vec![topic.clone()],
+            );
+            let mut fact_tags = tags;
+            if !fact_tags.iter().any(|t| t.eq_ignore_ascii_case(&topic)) {
+                fact_tags.push(topic.clone());
+            }
+            let fact_id = self.graph.record_fact(&text, fact_tags);
+            self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.0);
+        }
+    }
+
+    /// Processes a player turn (dialogue, RP action, `*emote*`, or lore query),
+    /// updates graph memory, and returns a grounded offline GM response.
+    pub fn respond(&mut self, user_input: &str) -> ChatResponse {
+        let trimmed = user_input.trim();
+        if trimmed.is_empty() {
+            return ChatResponse {
+                reply: "The fire crackles softly. Speak, declare an action (*looks around*), or type /help for commands.".to_string(),
+                sources: Vec::new(),
+                graph_hits: 0,
+                confidence: 1.0,
+                mode: "intent",
+            };
+        }
+
+        let user_turn_id = self.graph.record_turn("user", trimmed, self.last_turn_id);
+        self.last_turn_id = Some(user_turn_id);
+        self.turn_counter += 1;
+
+        let is_emote = trimmed.starts_with('*') && trimmed.ends_with('*') && trimmed.len() > 2;
+        let effective = if is_emote {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        };
+
+        let lower = effective.to_lowercase();
+        let cleaned = lower
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '\'')
+            .trim();
+
+        let mut derived_ids: Vec<u64> = Vec::new();
+        let response = if let Some(resp) =
+            self.handle_direct_intent(effective, cleaned, is_emote, user_turn_id, &mut derived_ids)
+        {
+            resp
+        } else if let Some(topic) = extract_memory_recall_topic(&lower) {
+            self.handle_memory_recall(&topic, user_turn_id, &mut derived_ids)
+        } else if let Some(target) = extract_look_target(&lower) {
+            self.handle_look_action(&target, user_turn_id, is_emote, &mut derived_ids)
+        } else {
+            self.handle_graph_rag(effective, user_turn_id, is_emote, &mut derived_ids)
+        };
+
+        let assistant_turn_id = self
+            .graph
+            .record_turn("assistant", &response.reply, self.last_turn_id);
+        self.last_turn_id = Some(assistant_turn_id);
+        self.turn_counter += 1;
+
+        let mut seen = HashSet::new();
+        for node_id in derived_ids.into_iter().take(4) {
+            if node_id != user_turn_id && node_id != assistant_turn_id && seen.insert(node_id) {
+                self.graph
+                    .add_edge(assistant_turn_id, node_id, EdgeKind::DerivedFrom, 1.0);
+            }
+        }
+
+        response
+    }
+
+    /// Teaches a single world lore fact interactively, storing it in both the knowledge graph
+    /// and the local retrieval/generation model.
+    pub fn teach_fact(&mut self, fact: &str) -> u64 {
+        let clean = fact.trim();
+        let topic_id = self.graph.add_node(
+            NodeKind::Topic,
+            "user-taught",
+            "World lore and facts taught by the player",
+            1.6,
+            vec!["user-taught".to_string()],
+        );
+        let fact_id = self
+            .graph
+            .record_fact(clean, vec!["user-taught".to_string()]);
+        self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.2);
+        self.model.train_from_text("user-taught", clean);
+        fact_id
+    }
+
+    /// Loads a custom lore pack file, trains the local model, and indexes all entries in the graph.
+    pub fn ingest_file(&mut self, path: &Path) -> io::Result<usize> {
+        let entries = load_custom_corpus(path)?;
+        for (topic, text) in &entries {
+            self.model.train_from_text(topic, text);
+            let topic_id = self.graph.add_node(
+                NodeKind::Topic,
+                topic,
+                &format!("Topic: {}", topic),
+                1.5,
+                vec![topic.clone()],
+            );
+            let fact_id = self.graph.record_fact(text, vec![topic.clone()]);
+            self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.0);
+        }
+        Ok(entries.len())
+    }
+
+    pub fn save_state(&self, model_path: &Path, graph_path: &Path) -> io::Result<()> {
+        self.model.save_to_file(model_path)?;
+        self.graph.save_to_file(graph_path)?;
+        Ok(())
+    }
+
+    /// Loads saved model and graph files if both exist and parse cleanly;
+    /// otherwise initializes a fresh engine from the built-in lore corpus.
+    pub fn load_or_init(model_path: &Path, graph_path: &Path) -> Self {
+        if model_path.exists() && graph_path.exists() {
+            if let (Ok(model), Ok(graph)) = (
+                LocalModel::load_from_file(model_path),
+                KnowledgeGraph::load_from_file(graph_path),
+            ) {
+                return Self::new(model, graph);
+            }
+        }
+        Self::from_builtin()
+    }
+
+    fn handle_direct_intent(
+        &mut self,
+        raw: &str,
+        cleaned: &str,
+        is_emote: bool,
+        user_turn_id: u64,
+        derived_ids: &mut Vec<u64>,
+    ) -> Option<ChatResponse> {
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+
+        // Greetings
+        let is_greeting = !is_emote
+            && !words.is_empty()
+            && words.len() <= 4
+            && matches!(
+                cleaned,
+                "hi" | "hello"
+                    | "hey"
+                    | "greetings"
+                    | "hail"
+                    | "good morning"
+                    | "good afternoon"
+                    | "good evening"
+                    | "yo"
+                    | "sup"
+            );
+        if is_greeting {
+            let mut intro = if let Some((name, nid)) = self.find_user_name(user_turn_id) {
+                derived_ids.push(nid);
+                format!("Well met again, {}", name)
+            } else {
+                "Well met, traveler".to_string()
+            };
+            if let Some((class, cid)) = self.find_user_class(user_turn_id) {
+                derived_ids.push(cid);
+                intro.push_str(&format!(" ({})", class));
+            }
+            let location_note = if let Some((loc, lid)) = self.find_last_location(user_turn_id) {
+                derived_ids.push(lid);
+                format!(" You are still near {}.", loc)
+            } else {
+                " The hearth at the Lantern and Anchor Tavern burns warm tonight. Try \"look around\", introduce yourself, or ask about local rumors.".to_string()
+            };
+            return Some(ChatResponse {
+                reply: format!("{}!{}", intro, location_note),
+                sources: vec!["intent:greeting".to_string()],
+                graph_hits: derived_ids.len(),
+                confidence: 0.95,
+                mode: "intent",
+            });
+        }
+
+        // Farewell
+        if matches!(
+            cleaned,
+            "bye" | "goodbye" | "farewell" | "see you" | "cya" | "good night"
+        ) {
+            return Some(ChatResponse {
+                reply: "Safe travels. The chronicle rests until you return — use /quit to save and exit.".to_string(),
+                sources: vec!["intent:farewell".to_string()],
+                graph_hits: 0,
+                confidence: 0.95,
+                mode: "intent",
+            });
+        }
+
+        // Thanks
+        if matches!(
+            cleaned,
+            "thanks" | "thank you" | "thx" | "ty" | "appreciate it" | "thanks a lot"
+        ) {
+            return Some(ChatResponse {
+                reply: "Anytime, adventurer. What do you do next?".to_string(),
+                sources: vec!["intent:thanks".to_string()],
+                graph_hits: 0,
+                confidence: 0.95,
+                mode: "intent",
+            });
+        }
+
+        // Identity / engine self-description
+        if cleaned.contains("who are you")
+            || cleaned.contains("what are you")
+            || cleaned.contains("what is your name")
+            || cleaned.contains("whats your name")
+            || cleaned.contains("about yourself")
+            || cleaned.contains("how do you work")
+        {
+            return Some(ChatResponse {
+                reply: "I am graph-chat-rs, a local offline text-based roleplay simulator and narrator written in pure Rust with zero external APIs. I combine a pretrained BM25/TF-IDF lore model and n-gram flavor generator with a persistent KnowledgeGraph that tracks your character, items, locations, NPCs, and turns.".to_string(),
+                sources: vec!["intent:identity".to_string()],
+                graph_hits: 0,
+                confidence: 0.96,
+                mode: "intent",
+            });
+        }
+
+        // Player name recall
+        if cleaned.contains("what is my name")
+            || cleaned.contains("whats my name")
+            || cleaned.contains("what's my name")
+            || cleaned.contains("do you know my name")
+            || cleaned == "remember my name"
+        {
+            if let Some((name, nid)) = self.find_user_name(user_turn_id) {
+                derived_ids.push(nid);
+                return Some(ChatResponse {
+                    reply: format!("Your name is {}.", name),
+                    sources: vec![format!("graph:fact#{}", nid)],
+                    graph_hits: 1,
+                    confidence: 0.95,
+                    mode: "memory-recall",
+                });
+            }
+            return Some(ChatResponse {
+                reply: "Your name has not been written into the chronicle yet. Introduce yourself by saying \"my name is <Name>\".".to_string(),
+                sources: Vec::new(),
+                graph_hits: 0,
+                confidence: 0.35,
+                mode: "memory-recall",
+            });
+        }
+
+        // Character sheet / class / identity recall
+        if matches!(
+            cleaned,
+            "who am i"
+                | "what is my class"
+                | "whats my class"
+                | "what's my class"
+                | "what is my role"
+                | "my character"
+                | "character sheet"
+                | "who am i playing"
+        ) {
+            let name_opt = self.find_user_name(user_turn_id);
+            let class_opt = self.find_user_class(user_turn_id);
+            let loc_opt = self.find_last_location(user_turn_id);
+            let mut bits = Vec::new();
+            let mut sources = Vec::new();
+            if let Some((n, id)) = name_opt {
+                bits.push(format!("Name: {}", n));
+                sources.push(format!("graph:fact#{}", id));
+                derived_ids.push(id);
+            }
+            if let Some((c, id)) = class_opt {
+                bits.push(format!("Role/Class: {}", c));
+                sources.push(format!("graph:fact#{}", id));
+                derived_ids.push(id);
+            }
+            if let Some((l, id)) = loc_opt {
+                bits.push(format!("Last location: {}", l));
+                sources.push(format!("graph:fact#{}", id));
+                derived_ids.push(id);
+            }
+            if !bits.is_empty() {
+                return Some(ChatResponse {
+                    reply: format!("From the chronicle — {}.", bits.join(" | ")),
+                    sources,
+                    graph_hits: derived_ids.len(),
+                    confidence: 0.93,
+                    mode: "memory-recall",
+                });
+            }
+            return Some(ChatResponse {
+                reply: "No character sheet is recorded yet. Try \"my name is Aria\" and \"I am a ranger\".".to_string(),
+                sources: Vec::new(),
+                graph_hits: 0,
+                confidence: 0.30,
+                mode: "memory-recall",
+            });
+        }
+
+        // Inventory recall
+        let is_inventory_query = matches!(
+            cleaned,
+            "inventory"
+                | "inv"
+                | "check inventory"
+                | "my inventory"
+                | "show inventory"
+                | "show my inventory"
+                | "my items"
+                | "my gear"
+                | "list my items"
+                | "what am i carrying"
+                | "what do i carry"
+                | "what do i have"
+                | "what items do i have"
+                | "what is in my inventory"
+                | "what's in my inventory"
+                | "whats in my inventory"
+                | "what is in my pack"
+                | "what's in my pack"
+                | "whats in my pack"
+                | "what is in my bag"
+                | "what's in my bag"
+                | "whats in my bag"
+                | "in my pack"
+                | "in my bag"
+        ) || ((cleaned.contains("my inventory")
+            || cleaned.contains("my pack")
+            || cleaned.contains("my bag"))
+            && (cleaned.starts_with("what")
+                || cleaned.starts_with("show")
+                || cleaned.starts_with("check")
+                || cleaned.starts_with("list")));
+        if is_inventory_query {
+            let items = self.find_inventory_items(user_turn_id);
+            if !items.is_empty() {
+                let mut names = Vec::new();
+                let mut sources = Vec::new();
+                for (item, id) in items {
+                    names.push(format!("- {}", item));
+                    sources.push(format!("graph:fact#{}", id));
+                    derived_ids.push(id);
+                }
+                return Some(ChatResponse {
+                    reply: format!("You check your pack and find:\n{}", names.join("\n")),
+                    sources,
+                    graph_hits: derived_ids.len(),
+                    confidence: 0.92,
+                    mode: "memory-recall",
+                });
+            }
+            return Some(ChatResponse {
+                reply: "Your pack is empty so far. Try \"I pick up the brass compass\" to record gear in graph memory.".to_string(),
+                sources: Vec::new(),
+                graph_hits: 0,
+                confidence: 0.35,
+                mode: "memory-recall",
+            });
+        }
+
+        // Current location recall
+        if matches!(
+            cleaned,
+            "where am i"
+                | "current location"
+                | "where did i go"
+                | "my location"
+                | "where are we"
+        ) {
+            if let Some((loc, lid)) = self.find_last_location(user_turn_id) {
+                derived_ids.push(lid);
+                let mut sources = vec![format!("graph:fact#{}", lid)];
+                let scene = self.best_lore_snippet(&loc, user_turn_id);
+                let reply = if let Some((snippet, src, sid)) = scene {
+                    sources.push(src);
+                    if let Some(id) = sid {
+                        derived_ids.push(id);
+                    }
+                    format!("You are at {}. {}", loc, snippet)
+                } else {
+                    format!("You last arrived at {}.", loc)
+                };
+                return Some(ChatResponse {
+                    reply,
+                    sources,
+                    graph_hits: derived_ids.len(),
+                    confidence: 0.90,
+                    mode: "memory-recall",
+                });
+            }
+            return Some(ChatResponse {
+                reply: "No travel has been logged yet. Say \"I enter the tavern\" or \"I go to the Briarwood Forest\" to begin.".to_string(),
+                sources: Vec::new(),
+                graph_hits: 0,
+                confidence: 0.35,
+                mode: "memory-recall",
+            });
+        }
+
+        // Declarative character, memory, inventory, movement, and NPC actions
+        if !raw.ends_with('?') {
+            let lower = raw.to_lowercase();
+
+            // Compound player name + role/class capture (e.g. "My name is Lira and I am a ranger")
+            if let Some(rest) =
+                extract_after_prefix(raw, &lower, &["my name is ", "call me ", "i am called "])
+            {
+                let rest_lower = rest.to_lowercase();
+                if let Some((raw_name, raw_role)) = split_compound_name_role(rest, &rest_lower) {
+                    let clean_name = trim_rp_value(raw_name);
+                    let clean_role = trim_rp_value(raw_role);
+                    if !clean_name.is_empty()
+                        && clean_name.split_whitespace().count() <= 4
+                        && !clean_role.is_empty()
+                        && clean_role.split_whitespace().count() <= 5
+                    {
+                        let name_fact = format!("The player's name is {}.", clean_name);
+                        let name_id = self.record_memory_fact(
+                            &name_fact,
+                            vec![
+                                "user-memory".to_string(),
+                                "name".to_string(),
+                                "character".to_string(),
+                            ],
+                            user_turn_id,
+                        );
+                        let role_fact = format!("The player is a {}.", clean_role);
+                        let role_id = self.record_memory_fact(
+                            &role_fact,
+                            vec![
+                                "user-memory".to_string(),
+                                "character".to_string(),
+                                "class".to_string(),
+                            ],
+                            user_turn_id,
+                        );
+                        derived_ids.push(name_id);
+                        derived_ids.push(role_id);
+                        return Some(ChatResponse {
+                            reply: format!(
+                                "Noted in the chronicle — {}, a {}. May fortune favor your step.",
+                                clean_name, clean_role
+                            ),
+                            sources: vec![
+                                format!("graph:fact#{}", name_id),
+                                format!("graph:fact#{}", role_id),
+                            ],
+                            graph_hits: 2,
+                            confidence: 0.96,
+                            mode: "intent",
+                        });
+                    }
+                }
+
+                // Single-clause player name capture
+                let clean_name = trim_rp_value(rest);
+                if !clean_name.is_empty() && clean_name.split_whitespace().count() <= 4 {
+                    let fact_text = format!("The player's name is {}.", clean_name);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "name".to_string(), "character".to_string()],
+                        user_turn_id,
+                    );
+                    derived_ids.push(fid);
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "Your name, {}, is etched into the chronicle. Tell me your role or declare your first move.",
+                            clean_name
+                        ),
+                        sources: vec![format!("graph:fact#{}", fid)],
+                        graph_hits: 1,
+                        confidence: 0.95,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Player role / class capture
+            if let Some(role) = extract_after_prefix(
+                raw,
+                &lower,
+                &[
+                    "my class is ",
+                    "my role is ",
+                    "i am a ",
+                    "i am an ",
+                    "i'm a ",
+                    "i'm an ",
+                ],
+            ) {
+                let clean_role = trim_rp_value(role);
+                if !clean_role.is_empty()
+                    && clean_role.split_whitespace().count() <= 5
+                    && !lower.contains(" bit ")
+                {
+                    let fact_text = format!("The player is a {}.", clean_role);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "character".to_string(), "class".to_string()],
+                        user_turn_id,
+                    );
+                    derived_ids.push(fid);
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "Noted — the tale records you as a {}. May fortune favor your step.",
+                            clean_role
+                        ),
+                        sources: vec![format!("graph:fact#{}", fid)],
+                        graph_hits: 1,
+                        confidence: 0.92,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Explicit lore/memory note
+            if let Some(rem) = extract_after_prefix(raw, &lower, &["remember that ", "remember: "]) {
+                let clean_rem = rem.trim().trim_end_matches('.').trim();
+                if !clean_rem.is_empty() {
+                    let fact_text = format!("{}.", clean_rem);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "user-taught".to_string()],
+                        user_turn_id,
+                    );
+                    self.model.train_from_text("user-taught", &fact_text);
+                    derived_ids.push(fid);
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "The chronicler records this lore in graph memory: {}",
+                            fact_text
+                        ),
+                        sources: vec![format!("graph:fact#{}", fid)],
+                        graph_hits: 1,
+                        confidence: 0.92,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Inventory pickup
+            if let Some(item) = extract_after_prefix(
+                raw,
+                &lower,
+                &[
+                    "i pick up ",
+                    "pick up ",
+                    "i take ",
+                    "take ",
+                    "i grab ",
+                    "grab ",
+                    "i loot ",
+                    "i carry ",
+                    "i equip ",
+                ],
+            ) {
+                let clean_item = trim_rp_value(item);
+                if !clean_item.is_empty() && clean_item.split_whitespace().count() <= 8 {
+                    let fact_text = format!("The player carries {}.", clean_item);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec![
+                            "user-memory".to_string(),
+                            "inventory".to_string(),
+                            "item".to_string(),
+                        ],
+                        user_turn_id,
+                    );
+                    let entity_label = strip_leading_article(&clean_item);
+                    let eid = self.graph.add_node(
+                        NodeKind::Entity,
+                        entity_label,
+                        &format!("Item carried by player: {}", entity_label),
+                        1.3,
+                        vec!["item".to_string(), "inventory".to_string()],
+                    );
+                    self.graph.add_edge(fid, eid, EdgeKind::Mentions, 1.3);
+                    derived_ids.push(fid);
+                    derived_ids.push(eid);
+
+                    let mut sources = vec![format!("graph:fact#{}", fid)];
+                    let lore = self.best_lore_snippet(&clean_item, user_turn_id);
+                    let reply = if let Some((snippet, src, sid)) = lore {
+                        sources.push(src);
+                        if let Some(id) = sid {
+                            derived_ids.push(id);
+                        }
+                        format!("You stow {} in your pack. {}", clean_item, snippet)
+                    } else {
+                        format!("You stow {} in your pack and keep moving.", clean_item)
+                    };
+                    return Some(ChatResponse {
+                        reply,
+                        sources,
+                        graph_hits: derived_ids.len(),
+                        confidence: 0.90,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Inventory drop
+            if let Some(item) = extract_after_prefix(raw, &lower, &["i drop ", "drop ", "i leave "]) {
+                let clean_item = trim_rp_value(item);
+                if !clean_item.is_empty() && clean_item.split_whitespace().count() <= 8 {
+                    let fact_text = format!("The player dropped {}.", clean_item);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "inventory".to_string()],
+                        user_turn_id,
+                    );
+                    derived_ids.push(fid);
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "You set down {}. The chronicle notes it is no longer in your pack.",
+                            clean_item
+                        ),
+                        sources: vec![format!("graph:fact#{}", fid)],
+                        graph_hits: 1,
+                        confidence: 0.88,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Movement / entering a location
+            if let Some(place) = extract_after_prefix(
+                raw,
+                &lower,
+                &[
+                    "i go to ",
+                    "go to ",
+                    "i enter ",
+                    "enter ",
+                    "i walk to ",
+                    "i travel to ",
+                    "i head to ",
+                    "i visit ",
+                    "i step into ",
+                ],
+            ) {
+                let clean_place = trim_rp_value(place);
+                if !clean_place.is_empty() && clean_place.split_whitespace().count() <= 8 {
+                    let fact_text = format!("The player visited {}.", clean_place);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "location".to_string()],
+                        user_turn_id,
+                    );
+                    let entity_label = strip_leading_article(&clean_place);
+                    let eid = self.graph.add_node(
+                        NodeKind::Entity,
+                        entity_label,
+                        &format!("Location visited: {}", entity_label),
+                        1.4,
+                        vec!["location".to_string()],
+                    );
+                    self.graph.add_edge(fid, eid, EdgeKind::Mentions, 1.3);
+                    derived_ids.push(fid);
+                    derived_ids.push(eid);
+
+                    let mut sources = vec![format!("graph:fact#{}", fid)];
+                    let lore = self.best_lore_snippet(&clean_place, user_turn_id);
+                    let reply = if let Some((snippet, src, sid)) = lore {
+                        sources.push(src);
+                        if let Some(id) = sid {
+                            derived_ids.push(id);
+                        }
+                        format!("You arrive at {}. {}", clean_place, snippet)
+                    } else {
+                        format!(
+                            "You step into {}. The surroundings wait for you to explore or speak.",
+                            clean_place
+                        )
+                    };
+                    return Some(ChatResponse {
+                        reply,
+                        sources,
+                        graph_hits: derived_ids.len(),
+                        confidence: 0.88,
+                        mode: "graph-rag",
+                    });
+                }
+            }
+
+            // NPC meeting / speaking
+            if let Some(npc) = extract_after_prefix(
+                raw,
+                &lower,
+                &[
+                    "i talk to ",
+                    "talk to ",
+                    "i speak to ",
+                    "speak to ",
+                    "i speak with ",
+                    "i meet ",
+                    "i greet ",
+                    "i approach ",
+                ],
+            ) {
+                let clean_npc = trim_rp_value(npc);
+                if !clean_npc.is_empty() && clean_npc.split_whitespace().count() <= 6 {
+                    let fact_text = format!("The player met {}.", clean_npc);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string(), "npc".to_string()],
+                        user_turn_id,
+                    );
+                    let entity_label = strip_leading_article(&clean_npc);
+                    let eid = self.graph.add_node(
+                        NodeKind::Entity,
+                        entity_label,
+                        &format!("NPC encountered: {}", entity_label),
+                        1.4,
+                        vec!["npc".to_string()],
+                    );
+                    self.graph.add_edge(fid, eid, EdgeKind::Mentions, 1.3);
+                    derived_ids.push(fid);
+                    derived_ids.push(eid);
+
+                    let mut sources = vec![format!("graph:fact#{}", fid)];
+                    let lore = self.best_lore_snippet(&clean_npc, user_turn_id);
+                    let reply = if let Some((snippet, src, sid)) = lore {
+                        sources.push(src);
+                        if let Some(id) = sid {
+                            derived_ids.push(id);
+                        }
+                        format!(
+                            "You turn to {}. {} They watch quietly, waiting to hear what you ask.",
+                            clean_npc, snippet
+                        )
+                    } else {
+                        format!(
+                            "You approach {}. They incline their head and listen. What do you say?",
+                            clean_npc
+                        )
+                    };
+                    return Some(ChatResponse {
+                        reply,
+                        sources,
+                        graph_hits: derived_ids.len(),
+                        confidence: 0.86,
+                        mode: "graph-rag",
+                    });
+                }
+            }
+
+            // Preferences capture
+            if let Some(pref) = extract_after_prefix(raw, &lower, &["i prefer ", "i like ", "i love "]) {
+                let clean_pref = trim_rp_value(pref);
+                if !clean_pref.is_empty() && clean_pref.split_whitespace().count() <= 10 {
+                    let verb = if lower.starts_with("i prefer ") {
+                        "prefers"
+                    } else if lower.starts_with("i love ") {
+                        "loves"
+                    } else {
+                        "likes"
+                    };
+                    let fact_text = format!("The player {} {}.", verb, clean_pref);
+                    let fid = self.record_memory_fact(
+                        &fact_text,
+                        vec!["user-memory".to_string()],
+                        user_turn_id,
+                    );
+                    derived_ids.push(fid);
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "Noted in the chronicle — you {} {}.",
+                            verb.trim_end_matches('s'),
+                            clean_pref
+                        ),
+                        sources: vec![format!("graph:fact#{}", fid)],
+                        graph_hits: 1,
+                        confidence: 0.90,
+                        mode: "intent",
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
+    fn handle_look_action(
+        &self,
+        target: &str,
+        current_turn_id: u64,
+        is_emote: bool,
+        derived_ids: &mut Vec<u64>,
+    ) -> ChatResponse {
+        let query = if target.is_empty() || target == "around" {
+            self.find_last_location(current_turn_id)
+                .map(|(loc, _)| loc)
+                .unwrap_or_else(|| "lantern and anchor tavern".to_string())
+        } else {
+            target.to_string()
+        };
+        let mut resp = self.handle_graph_rag(&query, current_turn_id, true, derived_ids);
+        if is_emote && resp.mode == "fallback" {
+            resp.reply = format!(
+                "You pause to take in {}. No specific lore is recorded yet — add details with /teach <fact> or /train <lore-file>.",
+                query
+            );
+        }
+        resp
+    }
+
+    fn handle_memory_recall(
+        &self,
+        topic: &str,
+        current_turn_id: u64,
+        derived_ids: &mut Vec<u64>,
+    ) -> ChatResponse {
+        let query = topic.trim();
+        let hits = self.graph.retrieve_relevant(query, 2, 14);
+
+        let mut facts: Vec<(f64, u64, String)> = Vec::new();
+        let mut seen_texts: Vec<Vec<String>> = Vec::new();
+        let mut graph_hits = 0usize;
+
+        let q_tokens = content_tokens(query);
+
+        for (score, node, _hops) in hits {
+            if node.id == current_turn_id {
+                continue;
+            }
+            if node.kind == NodeKind::Turn && is_question_or_fallback(&node.content) {
+                continue;
+            }
+            if score >= 0.08 {
+                graph_hits += 1;
+            }
+            if node.kind == NodeKind::Fact {
+                let n_toks = content_tokens(&node.content);
+                if seen_texts
+                    .iter()
+                    .any(|prev| jaccard_similarity(prev, &n_toks) >= 0.8)
+                {
+                    continue;
+                }
+                let is_user_mem = node
+                    .tags
+                    .iter()
+                    .any(|t| t == "user-memory" || t == "user-taught");
+                let cov = token_coverage(&q_tokens, &n_toks);
+                if cov > 0.0 || (is_user_mem && score >= 0.12) {
+                    let boost = if is_user_mem { 0.45 } else { 0.0 };
+                    facts.push((score + boost, node.id, node.content.clone()));
+                    seen_texts.push(n_toks);
+                }
+            }
+        }
+
+        facts.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        if !facts.is_empty() {
+            let mut lines = Vec::new();
+            let mut sources = Vec::new();
+            for (_, id, content) in facts.iter().take(4) {
+                lines.push(format!("- {}", content));
+                sources.push(format!("graph:fact#{}", id));
+                derived_ids.push(*id);
+            }
+            let conf = (0.55 + (facts[0].0 / 3.0).min(0.4)).clamp(0.55, 0.95);
+            return ChatResponse {
+                reply: format!(
+                    "From the story chronicle regarding \"{}\":\n{}",
+                    query,
+                    lines.join("\n")
+                ),
+                sources,
+                graph_hits: graph_hits.max(facts.len()),
+                confidence: conf,
+                mode: "memory-recall",
+            };
+        }
+
+        ChatResponse {
+            reply: format!(
+                "The chronicle holds nothing about \"{}\" yet. Record it with /teach <fact> or import a lore pack with /train <file>.",
+                query
+            ),
+            sources: Vec::new(),
+            graph_hits,
+            confidence: 0.12,
+            mode: "memory-recall",
+        }
+    }
+
+    fn handle_graph_rag(
+        &self,
+        query: &str,
+        current_turn_id: u64,
+        allow_flavor: bool,
+        derived_ids: &mut Vec<u64>,
+    ) -> ChatResponse {
+        let mut q_tokens = content_tokens(query);
+        if q_tokens.is_empty() {
+            q_tokens = tokenize(query);
+        }
+
+        // 1. Graph memory retrieval via spreading activation.
+        let raw_graph_hits = self.graph.retrieve_relevant(query, 2, 12);
+        let mut graph_hits = 0usize;
+        let mut candidates: Vec<RankedCandidate> = Vec::new();
+        let mut related_concepts: Vec<String> = Vec::new();
+        let mut best_graph_score = 0.0_f64;
+
+        for (score, node, hops) in raw_graph_hits {
+            if node.id == current_turn_id {
+                continue;
+            }
+            if node.kind == NodeKind::Turn && is_question_or_fallback(&node.content) {
+                continue;
+            }
+            if score >= 0.08 {
+                graph_hits += 1;
+            }
+            match node.kind {
+                NodeKind::Fact => {
+                    let n_tokens = content_tokens(&node.content);
+                    let cov = token_coverage(&q_tokens, &n_tokens);
+                    let cos = cosine_tf_similarity(&q_tokens, &n_tokens);
+                    let user_mem = node
+                        .tags
+                        .iter()
+                        .any(|t| t == "user-memory" || t == "user-taught");
+                    let user_boost = if user_mem { 0.45 } else { 0.0 };
+                    let unified = score * 0.8 + cov * 1.4 + cos * 0.9 + user_boost;
+                    best_graph_score = best_graph_score.max(score);
+                    candidates.push(RankedCandidate {
+                        score: unified,
+                        coverage: cov,
+                        text: node.content.clone(),
+                        tokens: n_tokens,
+                        source: if user_mem {
+                            format!("graph:user-fact#{}", node.id)
+                        } else {
+                            format!("graph:fact#{}", node.id)
+                        },
+                        from_graph: true,
+                        from_model: false,
+                        user_memory: user_mem,
+                        node_id: Some(node.id),
+                    });
+                }
+                NodeKind::Concept | NodeKind::Topic | NodeKind::Entity => {
+                    if hops >= 1
+                        && score >= 0.1
+                        && related_concepts.len() < 3
+                        && !is_noisy_thread_label(&node.label)
+                        && !related_concepts
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(&node.label))
+                    {
+                        related_concepts.push(node.label.clone());
+                    }
+                }
+                NodeKind::Turn => {}
+            }
+        }
+
+        // 2. Local pretrained lore model retrieval.
+        let model_hits = self.model.score_query(query, 4);
+        let mut best_model_score = 0.0_f64;
+
+        for (m_score, doc) in model_hits {
+            best_model_score = best_model_score.max(m_score);
+            let cov = token_coverage(&q_tokens, &doc.tokens);
+            let cos = cosine_tf_similarity(&q_tokens, &doc.tokens);
+            let user_mem = doc.topic == "user-taught";
+            let unified =
+                (m_score / 4.0) + cov * 1.3 + cos * 0.8 + if user_mem { 0.4 } else { 0.0 };
+
+            let lower_text = doc.text.to_lowercase();
+            if let Some(existing) = candidates.iter_mut().find(|c| {
+                c.text.to_lowercase() == lower_text
+                    || jaccard_similarity(&c.tokens, &doc.tokens) >= 0.85
+            }) {
+                existing.from_model = true;
+                existing.score = existing.score.max(unified) + 0.35;
+                existing.coverage = existing.coverage.max(cov);
+                let model_src = format!("model:{}", doc.topic);
+                if !existing.source.contains(&model_src) {
+                    existing.source = format!("{}+{}", existing.source, model_src);
+                }
+            } else {
+                candidates.push(RankedCandidate {
+                    score: unified,
+                    coverage: cov,
+                    text: doc.text.clone(),
+                    tokens: doc.tokens.clone(),
+                    source: format!("model:{}", doc.topic),
+                    from_graph: false,
+                    from_model: true,
+                    user_memory: user_mem,
+                    node_id: None,
+                });
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.user_memory.cmp(&a.user_memory))
+        });
+
+        let mut selected: Vec<RankedCandidate> = Vec::new();
+        for cand in candidates {
+            let duplicate = selected.iter().any(|s| {
+                s.text.eq_ignore_ascii_case(&cand.text)
+                    || jaccard_similarity(&s.tokens, &cand.tokens) >= 0.72
+                    || cosine_tf_similarity(&s.tokens, &cand.tokens) >= 0.85
+            });
+            if !duplicate {
+                selected.push(cand);
+            }
+            if selected.len() >= 3 {
+                break;
+            }
+        }
+
+        let best_cov = selected.first().map(|c| c.coverage).unwrap_or(0.0);
+        let has_strong_evidence = !selected.is_empty()
+            && (best_cov >= 0.25 || best_model_score >= 2.2 || best_graph_score >= 0.35);
+
+        if !has_strong_evidence {
+            let conf = if selected.is_empty() {
+                0.05
+            } else {
+                (best_cov * 0.3 + (best_model_score / 15.0)).clamp(0.05, 0.19)
+            };
+            return ChatResponse {
+                reply: "I don't have a strong match in my offline world lore or graph memory for that. Expand this world with /teach <fact> or import a lore pack with /train <file>.".to_string(),
+                sources: Vec::new(),
+                graph_hits,
+                confidence: conf,
+                mode: "fallback",
+            };
+        }
+
+        let top = &selected[0];
+        let mut reply = top.text.clone();
+        let mut sources = vec![top.source.clone()];
+        if let Some(nid) = top.node_id {
+            derived_ids.push(nid);
+        }
+
+        if let Some(second) = selected.get(1) {
+            let relevant_enough = if second.user_memory {
+                second.coverage >= 0.45
+            } else {
+                second.coverage >= 0.25
+            };
+            if second.score >= top.score * 0.55 && relevant_enough {
+                reply.push_str(&format!(" Nearby detail: {}", second.text));
+                sources.push(second.source.clone());
+                if let Some(nid) = second.node_id {
+                    derived_ids.push(nid);
+                }
+            }
+        }
+
+        // Optional local n-gram flavor echo on open RP emotes/scenes.
+        if allow_flavor {
+            if let Some(seed_word) = q_tokens.first() {
+                let raw_echo = self
+                    .model
+                    .generate_continuation(seed_word, 6, self.turn_counter.wrapping_add(17));
+                let echo = trim_echo_dangling_words(&raw_echo);
+                if echo.split_whitespace().count() >= 4 {
+                    reply.push_str(&format!("\nEchoes: \"{}...\"", echo));
+                }
+            }
+        }
+
+        if !related_concepts.is_empty() {
+            reply.push_str(&format!(
+                "\nConnected threads: {}",
+                related_concepts.join(", ")
+            ));
+        }
+
+        let used_graph = selected.iter().take(2).any(|c| c.from_graph);
+        let used_model = selected.iter().take(2).any(|c| c.from_model);
+
+        let mode = if used_graph && used_model {
+            "graph-rag"
+        } else if used_graph {
+            if top.user_memory {
+                "memory-recall"
+            } else {
+                "graph-rag"
+            }
+        } else {
+            "model-retrieval"
+        };
+
+        let model_norm = (best_model_score / 6.0).min(1.0);
+        let graph_norm = (best_graph_score / 2.0).min(1.0);
+        let agreement_bonus = if used_graph && used_model { 0.08 } else { 0.0 };
+        let confidence =
+            (0.20 + 0.35 * best_cov + 0.25 * model_norm + 0.20 * graph_norm + agreement_bonus)
+                .clamp(0.20, 0.98);
+
+        ChatResponse {
+            reply,
+            sources,
+            graph_hits,
+            confidence,
+            mode,
+        }
+    }
+
+    fn record_memory_fact(&mut self, text: &str, tags: Vec<String>, turn_id: u64) -> u64 {
+        let fid = self.graph.record_fact(text, tags);
+        self.graph.add_edge(turn_id, fid, EdgeKind::Supports, 1.4);
+        fid
+    }
+
+    fn best_lore_snippet(
+        &self,
+        subject: &str,
+        current_turn_id: u64,
+    ) -> Option<(String, String, Option<u64>)> {
+        let q_toks = content_tokens(subject);
+        if q_toks.is_empty() {
+            return None;
+        }
+        let min_cov = if q_toks.len() >= 2 { 0.75 } else { 1.0 };
+        for (score, node, _hops) in self.graph.retrieve_relevant(subject, 1, 8) {
+            if node.id == current_turn_id || node.kind != NodeKind::Fact {
+                continue;
+            }
+            if node
+                .tags
+                .iter()
+                .any(|t| t == "user-memory" || t == "mechanics")
+            {
+                continue;
+            }
+            let n_toks = content_tokens(&node.content);
+            if score >= 0.25 && token_coverage(&q_toks, &n_toks) >= min_cov {
+                return Some((
+                    node.content.clone(),
+                    format!("graph:fact#{}", node.id),
+                    Some(node.id),
+                ));
+            }
+        }
+        let hits = self.model.score_query(subject, 1);
+        if let Some((m_score, doc)) = hits.first() {
+            if doc.topic != "mechanics"
+                && *m_score >= 2.2
+                && token_coverage(&q_toks, &doc.tokens) >= min_cov
+            {
+                return Some((doc.text.clone(), format!("model:{}", doc.topic), None));
+            }
+        }
+        None
+    }
+
+    fn find_user_name(&self, current_turn_id: u64) -> Option<(String, u64)> {
+        let mut matches: Vec<(u64, String, u64)> = Vec::new();
+        for query in ["the player's name is", "the user's name is", "my name is"] {
+            for (_score, node, _hops) in self.graph.retrieve_relevant(query, 2, 20) {
+                if node.id == current_turn_id {
+                    continue;
+                }
+                if node.kind == NodeKind::Turn && node.content.contains('?') {
+                    continue;
+                }
+                if let Some(name) = extract_name_from_text(&node.content) {
+                    let priority_ts = if node.kind == NodeKind::Fact {
+                        node.timestamp.saturating_add(1_000_000)
+                    } else {
+                        node.timestamp
+                    };
+                    matches.push((priority_ts, name, node.id));
+                }
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.into_iter().next().map(|(_, name, id)| (name, id))
+    }
+
+    fn find_user_class(&self, current_turn_id: u64) -> Option<(String, u64)> {
+        let mut matches: Vec<(u64, String, u64)> = Vec::new();
+        for query in ["the player is a", "player class role"] {
+            for (_score, node, _hops) in self.graph.retrieve_relevant(query, 2, 16) {
+                if node.id == current_turn_id || node.kind != NodeKind::Fact {
+                    continue;
+                }
+                if let Some(role) = extract_after_marker(&node.content, &["the player is a "]) {
+                    matches.push((node.timestamp, role, node.id));
+                }
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.into_iter().next().map(|(_, role, id)| (role, id))
+    }
+
+    fn find_last_location(&self, current_turn_id: u64) -> Option<(String, u64)> {
+        let mut matches: Vec<(u64, String, u64)> = Vec::new();
+        for (_score, node, _hops) in self
+            .graph
+            .retrieve_relevant("the player visited location", 2, 16)
+        {
+            if node.id == current_turn_id || node.kind != NodeKind::Fact {
+                continue;
+            }
+            if let Some(loc) = extract_after_marker(&node.content, &["the player visited "]) {
+                matches.push((node.timestamp, loc, node.id));
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.into_iter().next().map(|(_, loc, id)| (loc, id))
+    }
+
+    fn find_inventory_items(&self, current_turn_id: u64) -> Vec<(String, u64)> {
+        let mut carried: Vec<(u64, String, u64)> = Vec::new();
+        let mut dropped: HashSet<String> = HashSet::new();
+
+        for query in ["the player carries item inventory", "the player dropped"] {
+            for (_score, node, _hops) in self.graph.retrieve_relevant(query, 2, 24) {
+                if node.id == current_turn_id || node.kind != NodeKind::Fact {
+                    continue;
+                }
+                if let Some(item) = extract_after_marker(&node.content, &["the player dropped "]) {
+                    dropped.insert(item.to_lowercase());
+                } else if let Some(item) =
+                    extract_after_marker(&node.content, &["the player carries "])
+                {
+                    carried.push((node.timestamp, item, node.id));
+                }
+            }
+        }
+
+        carried.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (_, item, id) in carried {
+            let key = item.to_lowercase();
+            if !dropped.contains(&key) && seen.insert(key) {
+                out.push((item, id));
+            }
+        }
+        out
+    }
+}
+
+fn token_coverage(query_tokens: &[String], doc_tokens: &[String]) -> f64 {
+    if query_tokens.is_empty() || doc_tokens.is_empty() {
+        return 0.0;
+    }
+    let doc_set: HashSet<&str> = doc_tokens.iter().map(|s| s.as_str()).collect();
+    let mut unique_q: HashSet<&str> = HashSet::new();
+    let mut matched = 0usize;
+    for q in query_tokens {
+        if unique_q.insert(q.as_str()) && doc_set.contains(q.as_str()) {
+            matched += 1;
+        }
+    }
+    if unique_q.is_empty() {
+        0.0
+    } else {
+        matched as f64 / unique_q.len() as f64
+    }
+}
+
+fn extract_after_prefix<'a>(raw: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str> {
+    for p in prefixes {
+        if lower.starts_with(p) {
+            return raw.get(p.len()..);
+        }
+    }
+    None
+}
+
+fn extract_after_marker(text: &str, markers: &[&str]) -> Option<String> {
+    let lower = text.to_lowercase();
+    for marker in markers {
+        if let Some(idx) = lower.find(marker) {
+            if let Some(rest) = text.get(idx + marker.len()..) {
+                let cleaned = rest
+                    .split(|c: char| matches!(c, '.' | '!' | '?' | ';' | '\n'))
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn trim_rp_value(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | '*'))
+        .trim()
+        .to_string()
+}
+
+fn extract_look_target(lower: &str) -> Option<String> {
+    let trimmed = lower.trim().trim_end_matches('?').trim();
+    if matches!(
+        trimmed,
+        "look" | "look around" | "looks around" | "survey area" | "survey the room" | "observe"
+    ) {
+        return Some("around".to_string());
+    }
+    for prefix in [
+        "look at ",
+        "looks at ",
+        "examine ",
+        "examines ",
+        "inspect ",
+        "inspects ",
+        "observe ",
+        "observes ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let t = trim_rp_value(rest);
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn extract_memory_recall_topic(lower: &str) -> Option<String> {
+    let trimmed = lower.trim().trim_end_matches('?').trim();
+    for prefix in [
+        "what do you remember about ",
+        "what do you know about ",
+        "tell me what you remember about ",
+        "tell me what you know about ",
+        "what did i say about ",
+        "what did i tell you about ",
+        "do you remember anything about ",
+        "recall ",
+        "lore ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let topic = rest.trim();
+            if !topic.is_empty() {
+                return Some(topic.to_string());
+            }
+        }
+    }
+    if matches!(
+        trimmed,
+        "recap" | "story so far" | "what happened" | "what did i do" | "who did i meet"
+    ) {
+        return Some(if trimmed == "who did i meet" {
+            "player met npc".to_string()
+        } else {
+            "player visited carries met".to_string()
+        });
+    }
+    if trimmed == "what do i like" || trimmed == "what do i prefer" {
+        return Some("player likes prefers".to_string());
+    }
+    None
+}
+
+fn extract_name_from_text(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    for marker in [
+        "player's name is ",
+        "user's name is ",
+        "user name is ",
+        "my name is ",
+        "name is ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let start = idx + marker.len();
+            if let Some(rest) = text.get(start..) {
+                let candidate = rest
+                    .split(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | '\n'))
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let words: Vec<&str> = candidate.split_whitespace().collect();
+                if !words.is_empty() && words.len() <= 3 {
+                    let first_lower = words[0].to_lowercase();
+                    if !matches!(
+                        first_lower.as_str(),
+                        "graph" | "not" | "unknown" | "what"
+                    ) {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_question_or_fallback(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    text.trim_end().ends_with('?') || lower.contains(FALLBACK_MARKER)
+}
+
+fn split_compound_name_role<'a>(raw: &'a str, lower: &str) -> Option<(&'a str, &'a str)> {
+    for sep in [
+        " and i am a ",
+        " and i am an ",
+        " and i'm a ",
+        " and i'm an ",
+        " and my class is ",
+        " and my role is ",
+        ", i am a ",
+        ", i am an ",
+        ", i'm a ",
+        ", i'm an ",
+        ", a ",
+        ", an ",
+    ] {
+        if let Some(idx) = lower.find(sep) {
+            let name_part = raw.get(..idx)?;
+            let role_part = raw.get(idx + sep.len()..)?;
+            return Some((name_part, role_part));
+        }
+    }
+    None
+}
+
+fn strip_leading_article(s: &str) -> &str {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    for article in ["the ", "an ", "a "] {
+        if lower.starts_with(article) {
+            if let Some(rest) = trimmed.get(article.len()..) {
+                let r = rest.trim();
+                if !r.is_empty() {
+                    return r;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_noisy_thread_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.len() < 3 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "user"
+            | "player"
+            | "identity"
+            | "profile"
+            | "character"
+            | "class"
+            | "role"
+            | "name"
+            | "mechanics"
+            | "cue"
+            | "self"
+            | "item"
+            | "items"
+            | "npc"
+            | "location"
+            | "inventory"
+            | "fact"
+            | "topic"
+            | "custom"
+            | "user-memory"
+            | "user-taught"
+            | "near"
+            | "the"
+            | "and"
+    )
+}
+
+fn trim_echo_dangling_words(echo: &str) -> String {
+    let mut words: Vec<&str> = echo.split_whitespace().collect();
+    while let Some(&last) = words.last() {
+        let lower = last.to_lowercase();
+        let dangling = matches!(
+            lower.as_str(),
+            "a" | "an"
+                | "the"
+                | "and"
+                | "or"
+                | "of"
+                | "to"
+                | "in"
+                | "on"
+                | "at"
+                | "by"
+                | "for"
+                | "with"
+                | "from"
+                | "near"
+                | "under"
+                | "over"
+                | "into"
+                | "through"
+                | "as"
+                | "is"
+                | "are"
+                | "where"
+                | "when"
+                | "who"
+                | "that"
+                | "which"
+        );
+        if dangling {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembers_user_name_across_turns() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let r1 = engine.respond("my name is Alex");
+        assert!(r1.reply.contains("Alex"));
+
+        let r2 = engine.respond("what is my name?");
+        assert_eq!(r2.mode, "memory-recall");
+        assert!(r2.reply.contains("Alex"), "unexpected reply: {}", r2.reply);
+        assert!(r2.graph_hits >= 1);
+    }
+
+    #[test]
+    fn parses_compound_name_and_class_and_inventory_question() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let intro = engine.respond("My name is Lira and I am a ranger");
+        assert_eq!(intro.mode, "intent");
+        assert!(intro.reply.contains("Lira"));
+        assert!(intro.reply.to_lowercase().contains("ranger"));
+
+        let who = engine.respond("Who am I?");
+        assert_eq!(who.mode, "memory-recall");
+        assert!(who.reply.contains("Lira"), "unexpected: {}", who.reply);
+        assert!(
+            who.reply.to_lowercase().contains("ranger"),
+            "unexpected: {}",
+            who.reply
+        );
+
+        let pickup = engine.respond("I pick up a brass lantern");
+        assert!(
+            !pickup.reply.to_lowercase().contains("compass"),
+            "should not falsely attach Brass Compass lore: {}",
+            pickup.reply
+        );
+
+        let inv = engine.respond("What is in my inventory?");
+        assert_eq!(inv.mode, "memory-recall");
+        assert!(
+            inv.reply.to_lowercase().contains("brass lantern"),
+            "unexpected: {}",
+            inv.reply
+        );
+    }
+
+    #[test]
+    fn tracks_character_class_inventory_and_location() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("my name is Lyren");
+        engine.respond("I am a ranger");
+        engine.respond("I pick up the brass compass");
+        engine.respond("I enter the Lantern and Anchor Tavern");
+
+        let sheet = engine.respond("character sheet");
+        assert!(sheet.reply.contains("Lyren"));
+        assert!(sheet.reply.to_lowercase().contains("ranger"));
+
+        let inv = engine.respond("inventory");
+        assert_eq!(inv.mode, "memory-recall");
+        assert!(inv.reply.to_lowercase().contains("brass compass"));
+
+        let loc = engine.respond("where am i?");
+        assert_eq!(loc.mode, "memory-recall");
+        assert!(loc.reply.to_lowercase().contains("tavern"));
+    }
+
+    #[test]
+    fn teach_fact_is_retrievable() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let fid = engine.teach_fact("Guildmaster Orin hides a silver sigil beneath the tavern hearth.");
+        assert!(fid > 0);
+
+        let resp = engine.respond("Where does Guildmaster Orin hide the silver sigil?");
+        assert!(
+            resp.reply.to_lowercase().contains("hearth"),
+            "unexpected reply: {}",
+            resp.reply
+        );
+        assert!(resp.confidence >= 0.4);
+        assert!(matches!(resp.mode, "graph-rag" | "memory-recall" | "model-retrieval"));
+    }
+
+    #[test]
+    fn answers_pretrained_lore_and_emote() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let resp = engine.respond("Who is Mara Voss?");
+        assert!(resp.reply.to_lowercase().contains("tavern"));
+        assert!(resp.confidence >= 0.4);
+        assert!(!resp.sources.is_empty());
+
+        let emote = engine.respond("*examines the sunken ruins of vael*");
+        assert!(emote.reply.to_lowercase().contains("ruins") || emote.reply.to_lowercase().contains("vael"));
+    }
+
+    #[test]
+    fn low_confidence_query_falls_back_honestly() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let resp = engine.respond("xyzzy blorp quux flibbertigibbet");
+        assert_eq!(resp.mode, "fallback");
+        assert!(resp.confidence < 0.2);
+        assert!(resp.reply.contains("/teach"));
+    }
+
+    #[test]
+    fn handles_greetings_and_identity() {
+        let mut engine = ChatbotEngine::from_builtin();
+        let hi = engine.respond("hello");
+        assert_eq!(hi.mode, "intent");
+        let id = engine.respond("who are you?");
+        assert_eq!(id.mode, "intent");
+        assert!(id.reply.to_lowercase().contains("roleplay"));
+    }
+
+    #[test]
+    fn save_and_load_preserves_taught_facts() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.teach_fact("The secret passcode for the obsidian vault is amethyst.");
+
+        let pid = std::process::id();
+        let model_path = std::env::temp_dir().join(format!("graph_chat_rs_eng_m_{}.ckpt", pid));
+        let graph_path = std::env::temp_dir().join(format!("graph_chat_rs_eng_g_{}.db", pid));
+
+        engine
+            .save_state(&model_path, &graph_path)
+            .expect("save_state should succeed");
+
+        let mut loaded = ChatbotEngine::load_or_init(&model_path, &graph_path);
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&graph_path);
+
+        let resp = loaded.respond("What is the obsidian vault passcode?");
+        assert!(
+            resp.reply.to_lowercase().contains("amethyst"),
+            "unexpected reply: {}",
+            resp.reply
+        );
+    }
+}

@@ -1,0 +1,7 @@
+/target/
+/data/
+*.ckpt
+*.db
+.DS_Store
+*.swp
+*.swo
