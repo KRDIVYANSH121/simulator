@@ -106,6 +106,7 @@ impl ChatbotEngine {
             };
         }
 
+        let conflicts_before = self.graph.contradictions().len();
         let user_turn_id = self.graph.record_turn("user", trimmed, self.last_turn_id);
         self.last_turn_id = Some(user_turn_id);
         self.turn_counter += 1;
@@ -123,7 +124,7 @@ impl ChatbotEngine {
             .trim();
 
         let mut derived_ids: Vec<u64> = Vec::new();
-        let response = if let Some(resp) =
+        let mut response = if let Some(resp) =
             self.handle_direct_intent(effective, cleaned, is_emote, user_turn_id, &mut derived_ids)
         {
             resp
@@ -134,6 +135,17 @@ impl ChatbotEngine {
         } else {
             self.handle_graph_rag(effective, user_turn_id, is_emote, &mut derived_ids)
         };
+
+        let all_conflicts = self.graph.contradictions();
+        if all_conflicts.len() > conflicts_before {
+            let latest = &all_conflicts[all_conflicts.len() - 1];
+            if !response.reply.contains("Canon update:") {
+                response.reply.push_str(&format!(
+                    "\n[Canon update: {} — honoring the newest entry.]",
+                    latest.reason
+                ));
+            }
+        }
 
         let assistant_turn_id = self
             .graph
@@ -608,6 +620,51 @@ impl ChatbotEngine {
             });
         }
 
+        // Active quests recall
+        if matches!(
+            cleaned,
+            "quests" | "my quests" | "active quests" | "quest log" | "show quests"
+        ) {
+            let count = self.graph.active_quests().len();
+            return Some(ChatResponse {
+                reply: self.graph.format_quests(),
+                sources: vec!["graph:quests".to_string()],
+                graph_hits: count,
+                confidence: if count > 0 { 0.92 } else { 0.45 },
+                mode: "memory-recall",
+            });
+        }
+
+        // NPC dispositions recall
+        if matches!(
+            cleaned,
+            "npcs" | "who do i know" | "npc list" | "my allies" | "dispositions" | "show npcs"
+        ) {
+            let count = self.graph.active_npc_dispositions().len();
+            return Some(ChatResponse {
+                reply: self.graph.format_npcs(),
+                sources: vec!["graph:npcs".to_string()],
+                graph_hits: count,
+                confidence: if count > 0 { 0.92 } else { 0.45 },
+                mode: "memory-recall",
+            });
+        }
+
+        // Canon contradictions recall
+        if matches!(
+            cleaned,
+            "contradictions" | "conflicts" | "canon conflicts" | "show contradictions"
+        ) {
+            let count = self.graph.contradictions().len();
+            return Some(ChatResponse {
+                reply: self.graph.format_contradictions(),
+                sources: vec!["graph:contradictions".to_string()],
+                graph_hits: count,
+                confidence: 0.90,
+                mode: "memory-recall",
+            });
+        }
+
         // Declarative character, memory, inventory, movement, and NPC actions
         if !raw.ends_with('?') {
             let lower = raw.to_lowercase();
@@ -937,6 +994,12 @@ impl ChatbotEngine {
                     derived_ids.push(eid);
 
                     let mut sources = vec![format!("graph:fact#{}", fid)];
+                    let disp_tag = match self.graph.npc_disposition(entity_label) {
+                        Some(("allied", _)) => " (allied)",
+                        Some(("hostile", _)) => " (hostile)",
+                        Some(("known", _)) => " (familiar)",
+                        _ => "",
+                    };
                     let lore = self.best_lore_snippet(&clean_npc, user_turn_id);
                     let reply = if let Some((snippet, src, sid)) = lore {
                         sources.push(src);
@@ -944,13 +1007,18 @@ impl ChatbotEngine {
                             derived_ids.push(id);
                         }
                         format!(
-                            "You turn to {}. {} They watch quietly, waiting to hear what you ask.",
-                            clean_npc, snippet
+                            "You turn to {}{}. {} They watch quietly, waiting to hear what you ask.",
+                            clean_npc, disp_tag, snippet
                         )
                     } else {
+                        let attitude = match self.graph.npc_disposition(entity_label) {
+                            Some(("allied", _)) => "They greet you warmly as an ally and listen closely.",
+                            Some(("hostile", _)) => "They narrow their eyes warily, hand drifting near their weapon.",
+                            _ => "They incline their head and listen.",
+                        };
                         format!(
-                            "You approach {}. They incline their head and listen. What do you say?",
-                            clean_npc
+                            "You approach {}{}. {} What do you say?",
+                            clean_npc, disp_tag, attitude
                         )
                     };
                     return Some(ChatResponse {
@@ -960,6 +1028,90 @@ impl ChatbotEngine {
                         confidence: 0.86,
                         mode: "graph-rag",
                     });
+                }
+            }
+
+            // Explicit quest tracking intents
+            if let Some(quest_text) = extract_after_prefix(
+                raw,
+                &lower,
+                &["i accept the quest to ", "i accept quest ", "quest: "],
+            ) {
+                let clean_q = quest_text.trim().trim_end_matches('.').trim();
+                if !clean_q.is_empty() {
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "Quest logged in the world graph: \"{}\". Use /quests anytime to review active threads.",
+                            clean_q
+                        ),
+                        sources: vec!["graph:quest".to_string()],
+                        graph_hits: 1,
+                        confidence: 0.90,
+                        mode: "intent",
+                    });
+                }
+            }
+
+            // Explicit NPC disposition / trust / hostility intents
+            if let Some(target) =
+                extract_after_prefix(raw, &lower, &["i trust ", "i ally with ", "i befriend "])
+            {
+                let trimmed_target = trim_rp_value(target);
+                let clean_target = strip_leading_article(&trimmed_target);
+                if !clean_target.is_empty() {
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "The chronicle notes your growing trust — {} is now marked allied in the world graph.",
+                            clean_target
+                        ),
+                        sources: vec!["graph:allied_with".to_string()],
+                        graph_hits: 1,
+                        confidence: 0.89,
+                        mode: "intent",
+                    });
+                }
+            }
+            if let Some(target) =
+                extract_after_prefix(raw, &lower, &["i attack ", "i fight ", "i distrust ", "i betray "])
+            {
+                let trimmed_target = trim_rp_value(target);
+                let clean_target = strip_leading_article(&trimmed_target);
+                if !clean_target.is_empty() {
+                    return Some(ChatResponse {
+                        reply: format!(
+                            "Tension flares — {} is now marked hostile in the world graph.",
+                            clean_target
+                        ),
+                        sources: vec!["graph:hostile_to".to_string()],
+                        graph_hits: 1,
+                        confidence: 0.89,
+                        mode: "intent",
+                    });
+                }
+            }
+            for (suffix, status_word) in [
+                (" trusts me", "allied"),
+                (" is loyal to me", "allied"),
+                (" is my ally", "allied"),
+                (" hates me", "hostile"),
+                (" distrusts me", "hostile"),
+                (" attacks me", "hostile"),
+                (" is hostile to me", "hostile"),
+            ] {
+                if let Some(pos) = lower.find(suffix) {
+                    let npc = raw[..pos].trim();
+                    if !npc.is_empty() && npc.split_whitespace().count() <= 4 {
+                        return Some(ChatResponse {
+                            reply: format!(
+                                "Noted in the chronicle — {}'s disposition toward you is now {}.",
+                                npc, status_word
+                            ),
+                            sources: vec![format!("graph:disposition:{status_word}")],
+                            graph_hits: 1,
+                            confidence: 0.89,
+                            mode: "intent",
+                        });
+                    }
                 }
             }
 
@@ -1941,5 +2093,32 @@ mod tests {
             "unexpected reply: {}",
             resp.reply
         );
+    }
+
+    #[test]
+    fn tracks_npc_disposition_quests_and_surfaces_contradictions() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("I accept the quest to find the Cipher Key.");
+        let quests = engine.respond("my quests");
+        assert!(quests.reply.to_lowercase().contains("cipher key"));
+
+        engine.respond("I meet Mara Voss at the Lantern and Anchor Tavern.");
+        let ally = engine.respond("Mara Voss trusts me.");
+        assert!(ally.reply.to_lowercase().contains("allied"));
+
+        let greet_ally = engine.respond("I talk to Mara Voss");
+        assert!(greet_ally.reply.to_lowercase().contains("allied"));
+
+        let turn_hostile = engine.respond("Mara Voss hates me.");
+        assert!(turn_hostile.reply.to_lowercase().contains("hostile"));
+        assert!(
+            turn_hostile.reply.contains("Canon update:"),
+            "expected polite contradiction notice, got: {}",
+            turn_hostile.reply
+        );
+
+        let npcs = engine.respond("npcs");
+        assert!(npcs.reply.to_lowercase().contains("mara voss"));
+        assert!(npcs.reply.to_lowercase().contains("hostile"));
     }
 }

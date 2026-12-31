@@ -48,10 +48,10 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
 
 ---
 
-## Stage 3 — Rich World Graph: NPCs, Quests, Contradictions & Map Export *(Day 3)*
+## Stage 3 — Rich World Graph: NPCs, Quests, Contradictions & Map Export *(Completed)*
 
 - **Goal:** Upgrade `KnowledgeGraph` into a structured campaign world graph with typed RP relations, NPC affinity/disposition, quest state tracking, canon contradiction detection, memory consolidation/pruning, and Graphviz map export.
-- **Credit/Effort Tier:** Medium
+- **Credit/Effort Tier:** Medium (Done)
 - **Files to Touch:**
   - `src/memory.rs` (typed `EdgeKind` variants such as `LocatedIn`, `Carries`, `AlliedWith`, `HostileTo`, `QuestFor`, `Knows`, `Prefers`, `IsA`, `Contradicts`; relation extraction for RP sentences; contradiction detection on conflicting lore/location/inventory facts; duplicate consolidation & low-weight pruning while pinning canon/active quests; simple community summaries; Graphviz DOT export)
   - `src/chat.rs` (update NPC trust/hostility on dialogue/actions, surface canon contradictions politely in GM narration, summarize active quests and nearby exits)
@@ -62,6 +62,7 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
   - `/quests` and `/npcs` summarize active quests and NPC dispositions from graph state.
   - `/export-dot world.dot` produces valid Graphviz DOT markup representing locations, NPCs, items, and factions.
   - Persistence round-trips all new edge types cleanly; unit tests cover every new capability.
+- **Status:** Complete (46/46 unit tests passing, zero external crates, release build clean).
 - **Copy-Paste Prompt for Day 3:**
   > We are starting **Stage 3** of `/home/antigravity/KRDIVYANSH121/simulator` (see `ROADMAP.md`). Keep pure Rust `std` only with zero external crates. Enhance `src/memory.rs` for our text-based roleplay simulator with: (1) typed RP relation extraction (`LocatedIn`, `Carries`, `AlliedWith`, `HostileTo`, `QuestFor`, `Knows`, `IsA`, `Prefers`), (2) canon contradiction detection (`Contradicts` edge + recency resolution), (3) duplicate fact consolidation and stale-node pruning (preserving pinned canon/active quests), (4) lightweight community/region summaries, and (5) Graphviz DOT world-map export. Wire `/quests`, `/npcs`, `/export-dot`, `/prune`, `/consolidate`, and `/communities` into `src/main.rs` and update `src/chat.rs` to reflect NPC disposition and quest/conflict tracking. Add unit tests and run `cargo test`.
 

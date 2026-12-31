@@ -63,6 +63,15 @@ pub enum EdgeKind {
     DerivedFrom,
     Supports,
     PartOf,
+    LocatedIn,
+    Carries,
+    AlliedWith,
+    HostileTo,
+    QuestFor,
+    Knows,
+    IsA,
+    Prefers,
+    Contradicts,
 }
 
 impl EdgeKind {
@@ -74,6 +83,15 @@ impl EdgeKind {
             EdgeKind::DerivedFrom => "derived_from",
             EdgeKind::Supports => "supports",
             EdgeKind::PartOf => "part_of",
+            EdgeKind::LocatedIn => "located_in",
+            EdgeKind::Carries => "carries",
+            EdgeKind::AlliedWith => "allied_with",
+            EdgeKind::HostileTo => "hostile_to",
+            EdgeKind::QuestFor => "quest_for",
+            EdgeKind::Knows => "knows",
+            EdgeKind::IsA => "is_a",
+            EdgeKind::Prefers => "prefers",
+            EdgeKind::Contradicts => "contradicts",
         }
     }
 
@@ -86,6 +104,15 @@ impl EdgeKind {
             "derived_from" | "derivedfrom" => Some(EdgeKind::DerivedFrom),
             "supports" => Some(EdgeKind::Supports),
             "part_of" | "partof" => Some(EdgeKind::PartOf),
+            "located_in" | "locatedin" => Some(EdgeKind::LocatedIn),
+            "carries" => Some(EdgeKind::Carries),
+            "allied_with" | "alliedwith" => Some(EdgeKind::AlliedWith),
+            "hostile_to" | "hostileto" => Some(EdgeKind::HostileTo),
+            "quest_for" | "questfor" => Some(EdgeKind::QuestFor),
+            "knows" => Some(EdgeKind::Knows),
+            "is_a" | "isa" => Some(EdgeKind::IsA),
+            "prefers" => Some(EdgeKind::Prefers),
+            "contradicts" => Some(EdgeKind::Contradicts),
             _ => None,
         }
     }
@@ -139,6 +166,43 @@ pub struct ActivatedNode {
     pub score: f64,
     pub hops: usize,
     pub via_edge: Option<EdgeKind>,
+}
+
+/// A canon contradiction detected between a newer claim and an older graph edge/fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContradictionReport {
+    pub newer_id: u64,
+    pub older_id: u64,
+    pub reason: String,
+    pub resolved_by: &'static str,
+}
+
+/// Report returned by graph consolidation or stale-node pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub removed_nodes: usize,
+    pub merged_facts: usize,
+    pub removed_edges: usize,
+}
+
+/// Summary of a detected world-graph community / region cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunitySummary {
+    pub id: usize,
+    pub title: String,
+    pub node_count: usize,
+    pub key_entities: Vec<String>,
+    pub sample_fact: Option<String>,
+}
+
+/// Structured RP relation extracted from natural-language dialogue or lore text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedRelation {
+    pub subject: String,
+    pub subject_kind: NodeKind,
+    pub relation: EdgeKind,
+    pub object: String,
+    pub object_kind: NodeKind,
 }
 
 /// Graph-based associative memory backing conversational recall and Graph-RAG.
@@ -406,11 +470,15 @@ impl KnowledgeGraph {
             }
         }
 
+        for rel in extract_rp_relations(clean) {
+            self.apply_relation(&rel, Some(fact_id));
+        }
+
         fact_id
     }
 
     /// Records a conversational turn, linking sequential flow, extracted concepts
-    /// and entities, and auto-extracted personal facts from user utterances.
+    /// and entities, typed RP relations, and auto-extracted personal facts.
     pub fn record_turn(&mut self, role: &str, text: &str, prev_turn_id: Option<u64>) -> u64 {
         let clean_role = role.trim().to_lowercase();
         let clean_text = text.trim();
@@ -456,6 +524,14 @@ impl KnowledgeGraph {
                     self.add_edge(turn_id, eid, EdgeKind::Mentions, 1.2);
                 }
                 self.add_edge(turn_id, fact_id, EdgeKind::Supports, 1.2);
+            }
+
+            // Directly extract typed RP relations (trust/hostility, location, quest, drop, etc.).
+            for rel in extract_rp_relations(clean_text) {
+                self.apply_relation(&rel, Some(turn_id));
+            }
+            for dropped in extract_dropped_items(clean_text) {
+                self.mark_item_dropped(&dropped, Some(turn_id));
             }
         }
 
@@ -683,7 +759,15 @@ impl KnowledgeGraph {
             }
 
             let kind_boost = match node.kind {
-                NodeKind::Fact => 1.25,
+                NodeKind::Fact => {
+                    if node.tags.iter().any(|t| t == "superseded") {
+                        0.60
+                    } else if node.tags.iter().any(|t| t == "user-memory") {
+                        1.35
+                    } else {
+                        1.25
+                    }
+                }
                 NodeKind::Entity | NodeKind::Topic => 1.02,
                 NodeKind::Concept => 0.85,
                 NodeKind::Turn => 0.80,
@@ -719,8 +803,19 @@ impl KnowledgeGraph {
                 } else {
                     act.score * max_seed_score
                 };
+                let fact_bonus = if node.kind == NodeKind::Fact {
+                    if node.tags.iter().any(|t| t == "superseded") {
+                        0.65
+                    } else if node.tags.iter().any(|t| t == "user-memory") {
+                        1.35
+                    } else {
+                        1.10
+                    }
+                } else {
+                    1.0
+                };
                 let weight_factor = 0.85 + 0.15 * node.weight.clamp(0.1, 5.0).sqrt();
-                Some((base_score * weight_factor, node, act.hops))
+                Some((base_score * weight_factor * fact_bonus, node, act.hops))
             })
             .collect();
 
@@ -1016,6 +1111,1118 @@ impl KnowledgeGraph {
         graph.next_id = graph.next_id.max(max_seen_id + 1);
         Ok(graph)
     }
+
+    /// Returns a read-only view of all directed edges in the graph.
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    /// Pins a node so [`KnowledgeGraph::prune_stale`] never removes it.
+    pub fn pin_node(&mut self, id: u64) -> bool {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            Self::merge_tags(&mut node.tags, vec!["pinned".to_string()]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a structured RP relation as a typed edge, detecting and resolving
+    /// canon contradictions in favor of the most recent claim.
+    pub fn apply_relation(
+        &mut self,
+        rel: &ExtractedRelation,
+        source_id: Option<u64>,
+    ) -> Vec<ContradictionReport> {
+        let mut reports = Vec::new();
+        let subj_clean = rel.subject.trim();
+        let obj_clean = rel.object.trim();
+        if subj_clean.is_empty() || obj_clean.is_empty() {
+            return reports;
+        }
+
+        let subj_tags = if subj_clean.eq_ignore_ascii_case("player") {
+            vec!["player".to_string(), "pinned".to_string()]
+        } else {
+            Vec::new()
+        };
+        let mut obj_tags = Vec::new();
+        match rel.relation {
+            EdgeKind::LocatedIn => obj_tags.push("location".to_string()),
+            EdgeKind::Carries => obj_tags.push("item".to_string()),
+            EdgeKind::QuestFor => {
+                obj_tags.push("quest".to_string());
+                obj_tags.push("active-quest".to_string());
+            }
+            EdgeKind::AlliedWith | EdgeKind::HostileTo | EdgeKind::Knows => {
+                if !obj_clean.eq_ignore_ascii_case("player") {
+                    obj_tags.push("npc".to_string());
+                }
+            }
+            _ => {}
+        }
+
+        let subj_id = self.add_node(rel.subject_kind, subj_clean, subj_clean, 1.3, subj_tags);
+        let obj_id = self.add_node(rel.object_kind, obj_clean, obj_clean, 1.3, obj_tags);
+        if subj_id == obj_id {
+            return reports;
+        }
+
+        // Handle conflicting NPC disposition: AlliedWith vs HostileTo.
+        let opposite = match rel.relation {
+            EdgeKind::AlliedWith => Some(EdgeKind::HostileTo),
+            EdgeKind::HostileTo => Some(EdgeKind::AlliedWith),
+            _ => None,
+        };
+        if let Some(opp_kind) = opposite {
+            let mut removed_opp = false;
+            let mut obsolete_indices = Vec::new();
+            for (idx, e) in self.edges.iter().enumerate() {
+                if e.kind == opp_kind
+                    && ((e.from == subj_id && e.to == obj_id)
+                        || (e.from == obj_id && e.to == subj_id))
+                {
+                    obsolete_indices.push(idx);
+                    removed_opp = true;
+                }
+            }
+            if removed_opp {
+                let newer_marker = source_id.unwrap_or(subj_id);
+                let older_marker = obj_id;
+                let reason = format!(
+                    "{subj_clean} {} {obj_clean} supersedes prior {}",
+                    rel.relation, opp_kind
+                );
+                // Remove obsolete opposing edge and record a Contradicts link on the marker nodes.
+                let opp_set: HashSet<usize> = obsolete_indices.into_iter().collect();
+                self.edges = self
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !opp_set.contains(i))
+                    .map(|(_, e)| e.clone())
+                    .collect();
+                self.rebuild_indexes();
+
+                self.add_edge(newer_marker, older_marker, EdgeKind::Contradicts, 1.2);
+                reports.push(ContradictionReport {
+                    newer_id: newer_marker,
+                    older_id: older_marker,
+                    reason,
+                    resolved_by: "recency",
+                });
+            }
+        }
+
+        // Exclusive single-location tracking: moving to a new place supersedes prior LocatedIn.
+        if rel.relation == EdgeKind::LocatedIn {
+            let mut old_targets: Vec<(usize, u64, String)> = Vec::new();
+            for (idx, e) in self.edges.iter().enumerate() {
+                if e.from == subj_id && e.kind == EdgeKind::LocatedIn && e.to != obj_id {
+                    let old_label = self
+                        .nodes
+                        .get(&e.to)
+                        .map(|n| n.label.clone())
+                        .unwrap_or_default();
+                    old_targets.push((idx, e.to, old_label));
+                }
+            }
+            if !old_targets.is_empty() {
+                let drop_set: HashSet<usize> = old_targets.iter().map(|(i, _, _)| *i).collect();
+                self.edges = self
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !drop_set.contains(i))
+                    .map(|(_, e)| e.clone())
+                    .collect();
+                self.rebuild_indexes();
+
+                for (_, old_loc_id, old_loc_label) in old_targets {
+                    // Only flag non-player entity location flips as contradictions (player travel is normal).
+                    if !subj_clean.eq_ignore_ascii_case("player") {
+                        let newer_marker = source_id.unwrap_or(subj_id);
+                        self.add_edge(newer_marker, old_loc_id, EdgeKind::Contradicts, 1.0);
+                        reports.push(ContradictionReport {
+                            newer_id: newer_marker,
+                            older_id: old_loc_id,
+                            reason: format!(
+                                "{subj_clean} moved from {old_loc_label} to {obj_clean}"
+                            ),
+                            resolved_by: "recency",
+                        });
+                    }
+                }
+            }
+        }
+
+        // Detect conflicting IsA role assignments for named NPCs/entities (e.g. innkeeper vs spy).
+        if rel.relation == EdgeKind::IsA && !subj_clean.eq_ignore_ascii_case("player") {
+            let mut old_roles: Vec<(u64, String)> = Vec::new();
+            for e in &self.edges {
+                if e.from == subj_id && e.kind == EdgeKind::IsA && e.to != obj_id {
+                    if let Some(old_node) = self.nodes.get(&e.to) {
+                        old_roles.push((old_node.id, old_node.label.clone()));
+                    }
+                }
+            }
+            for (old_role_id, old_role_label) in old_roles {
+                let newer_marker = source_id.unwrap_or(subj_id);
+                self.add_edge(newer_marker, old_role_id, EdgeKind::Contradicts, 1.1);
+                reports.push(ContradictionReport {
+                    newer_id: newer_marker,
+                    older_id: old_role_id,
+                    reason: format!(
+                        "{subj_clean} is_a {obj_clean} conflicts with prior is_a {old_role_label}"
+                    ),
+                    resolved_by: "recency",
+                });
+            }
+        }
+
+        self.add_edge(subj_id, obj_id, rel.relation, 1.25);
+
+        // Mark entity nodes as NPC when involved in social relations.
+        if matches!(
+            rel.relation,
+            EdgeKind::AlliedWith | EdgeKind::HostileTo | EdgeKind::Knows
+        ) {
+            if !subj_clean.eq_ignore_ascii_case("player") {
+                if let Some(n) = self.nodes.get_mut(&subj_id) {
+                    Self::merge_tags(&mut n.tags, vec!["npc".to_string()]);
+                }
+            }
+            if !obj_clean.eq_ignore_ascii_case("player") {
+                if let Some(n) = self.nodes.get_mut(&obj_id) {
+                    Self::merge_tags(&mut n.tags, vec!["npc".to_string()]);
+                }
+            }
+        }
+
+        if let Some(src) = source_id {
+            self.add_edge(src, subj_id, EdgeKind::Mentions, 0.9);
+            self.add_edge(src, obj_id, EdgeKind::Mentions, 0.9);
+        }
+
+        reports
+    }
+
+    /// Marks an item as dropped by the player, removing any active `(player, Carries, item)`
+    /// edge and recording a `Contradicts` edge to the prior carrying fact if found.
+    pub fn mark_item_dropped(&mut self, item: &str, source_id: Option<u64>) {
+        let item_key = canonical_label_key(NodeKind::Entity, item);
+        let player_id = self
+            .label_index
+            .get(&(NodeKind::Entity, "player".to_string()))
+            .copied();
+        let item_id = self
+            .label_index
+            .get(&(NodeKind::Entity, item_key.clone()))
+            .copied();
+
+        if let (Some(pid), Some(iid)) = (player_id, item_id) {
+            let before = self.edges.len();
+            self.edges
+                .retain(|e| !(e.from == pid && e.to == iid && e.kind == EdgeKind::Carries));
+            if self.edges.len() != before {
+                self.rebuild_indexes();
+            }
+        }
+
+        // Tag older "carries <item>" facts as superseded and link Contradicts.
+        let mut prior_facts = Vec::new();
+        for node in self.nodes.values() {
+            if node.kind == NodeKind::Fact {
+                let low = node.content.to_lowercase();
+                if (low.contains("carries") || low.contains("carrying"))
+                    && low.contains(&item_key)
+                    && !node.tags.iter().any(|t| t == "superseded")
+                {
+                    prior_facts.push(node.id);
+                }
+            }
+        }
+        for fid in prior_facts {
+            if let Some(n) = self.nodes.get_mut(&fid) {
+                Self::merge_tags(&mut n.tags, vec!["superseded".to_string()]);
+                n.weight = (n.weight * 0.4).max(0.2);
+            }
+            if let Some(src) = source_id {
+                self.add_edge(src, fid, EdgeKind::Contradicts, 1.0);
+            }
+        }
+    }
+
+    /// Returns all currently recorded canon contradictions linked via `Contradicts` edges.
+    pub fn contradictions(&self) -> Vec<ContradictionReport> {
+        let mut out = Vec::new();
+        for edge in &self.edges {
+            if edge.kind == EdgeKind::Contradicts {
+                let newer = self
+                    .nodes
+                    .get(&edge.from)
+                    .map(|n| truncate_chars(&n.content, 60))
+                    .unwrap_or_else(|| format!("#{}", edge.from));
+                let older = self
+                    .nodes
+                    .get(&edge.to)
+                    .map(|n| truncate_chars(&n.content, 60))
+                    .unwrap_or_else(|| format!("#{}", edge.to));
+                out.push(ContradictionReport {
+                    newer_id: edge.from,
+                    older_id: edge.to,
+                    reason: format!("\"{newer}\" conflicts with \"{older}\""),
+                    resolved_by: "recency",
+                });
+            }
+        }
+        out.sort_by_key(|r| (r.newer_id, r.older_id));
+        out
+    }
+
+    pub fn format_contradictions(&self) -> String {
+        let items = self.contradictions();
+        if items.is_empty() {
+            return "No canon contradictions detected in the world graph.".to_string();
+        }
+        let mut out = format!("Canon contradictions ({}):\n", items.len());
+        for (i, c) in items.iter().enumerate() {
+            out.push_str(&format!(
+                "  {}. [{} -> {}] {} (resolved by: {})\n",
+                i + 1,
+                c.newer_id,
+                c.older_id,
+                c.reason,
+                c.resolved_by
+            ));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Returns `(npc_name, disposition, edge_weight)` for every tracked NPC in the graph.
+    pub fn active_npc_dispositions(&self) -> Vec<(String, &'static str, f64)> {
+        let player_id = self
+            .label_index
+            .get(&(NodeKind::Entity, "player".to_string()))
+            .copied();
+
+        let mut disp: HashMap<u64, (&'static str, f64)> = HashMap::new();
+        for edge in &self.edges {
+            let (other_id, is_social) = match player_id {
+                Some(pid) if edge.from == pid => (edge.to, true),
+                Some(pid) if edge.to == pid => (edge.from, true),
+                _ => (edge.to, false),
+            };
+            if !is_social {
+                continue;
+            }
+            let status = match edge.kind {
+                EdgeKind::AlliedWith => Some("allied"),
+                EdgeKind::HostileTo => Some("hostile"),
+                EdgeKind::Knows => Some("known"),
+                _ => None,
+            };
+            if let Some(st) = status {
+                let rank = |s: &str| match s {
+                    "hostile" => 3,
+                    "allied" => 2,
+                    "known" => 1,
+                    _ => 0,
+                };
+                match disp.get(&other_id).copied() {
+                    Some((prev_st, _)) if rank(prev_st) > rank(st) => {}
+                    _ => {
+                        disp.insert(other_id, (st, edge.weight));
+                    }
+                }
+            }
+        }
+
+        // Also include entities tagged `npc` even without an explicit player edge yet.
+        for node in self.nodes.values() {
+            if node.kind == NodeKind::Entity
+                && node.tags.iter().any(|t| t == "npc")
+                && !node.label.eq_ignore_ascii_case("player")
+            {
+                disp.entry(node.id).or_insert(("met", node.weight));
+            }
+        }
+
+        let mut out: Vec<(String, &'static str, f64)> = disp
+            .into_iter()
+            .filter_map(|(id, (st, w))| {
+                let n = self.nodes.get(&id)?;
+                if n.label.eq_ignore_ascii_case("player") {
+                    None
+                } else {
+                    Some((n.label.clone(), st, w))
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out
+    }
+
+    /// Looks up a single NPC's current disposition toward the player.
+    pub fn npc_disposition(&self, name: &str) -> Option<(&'static str, f64)> {
+        let key = canonical_label_key(NodeKind::Entity, name);
+        self.active_npc_dispositions()
+            .into_iter()
+            .find(|(label, _, _)| canonical_label_key(NodeKind::Entity, label) == key)
+            .map(|(_, st, w)| (st, w))
+    }
+
+    pub fn format_npcs(&self) -> String {
+        let npcs = self.active_npc_dispositions();
+        if npcs.is_empty() {
+            return "No NPCs recorded yet. Try \"I meet Mara Voss\" or \"Torin trusts me\"."
+                .to_string();
+        }
+        let mut out = format!("Tracked NPCs ({}):\n", npcs.len());
+        for (name, status, weight) in npcs {
+            out.push_str(&format!("  - {name} [{status}, w={weight:.2}]\n"));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Returns active quest facts/rumors from the world graph (excluding superseded/completed).
+    pub fn active_quests(&self) -> Vec<(u64, String)> {
+        let mut quest_ids: HashSet<u64> = HashSet::new();
+        for node in self.nodes.values() {
+            let is_quest_tag = node
+                .tags
+                .iter()
+                .any(|t| t == "quest" || t == "active-quest");
+            let is_closed = node
+                .tags
+                .iter()
+                .any(|t| t == "completed" || t == "superseded");
+            if (node.kind == NodeKind::Fact || node.kind == NodeKind::Entity)
+                && is_quest_tag
+                && !is_closed
+                && !node.content.is_empty()
+            {
+                quest_ids.insert(node.id);
+            }
+        }
+        for edge in &self.edges {
+            if edge.kind == EdgeKind::QuestFor {
+                if let Some(n) = self.nodes.get(&edge.to) {
+                    let is_closed = n
+                        .tags
+                        .iter()
+                        .any(|t| t == "completed" || t == "superseded");
+                    if !is_closed && !n.content.is_empty() {
+                        quest_ids.insert(n.id);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(u64, String)> = quest_ids
+            .into_iter()
+            .filter_map(|id| {
+                let n = self.nodes.get(&id)?;
+                Some((id, n.content.clone()))
+            })
+            .collect();
+        out.sort_by_key(|&(id, _)| id);
+        out
+    }
+
+    pub fn format_quests(&self) -> String {
+        let quests = self.active_quests();
+        if quests.is_empty() {
+            return "No active quests logged yet. Try \"I accept the quest to find the Cipher Key\"."
+                .to_string();
+        }
+        let mut out = format!("Active Quests & Rumors ({}):\n", quests.len());
+        for (id, text) in quests {
+            out.push_str(&format!("  - [#{id}] {text}\n"));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Merges duplicate or near-duplicate `Fact` nodes whose content-token Jaccard
+    /// similarity is at least `similarity_threshold`, skipping contradictory pairs and
+    /// preserving all edges by redirecting them to the winning node.
+    pub fn consolidate_duplicates(&mut self, similarity_threshold: f64) -> MaintenanceReport {
+        let threshold = similarity_threshold.clamp(0.5, 1.0);
+        let contradicted_pairs: HashSet<(u64, u64)> = self
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Contradicts)
+            .flat_map(|e| [(e.from, e.to), (e.to, e.from)])
+            .collect();
+
+        let mut facts: Vec<(u64, Vec<String>, f64, u64, String)> = self
+            .nodes
+            .values()
+            .filter(|n| n.kind == NodeKind::Fact)
+            .map(|n| {
+                let norm_tokens: Vec<String> = tokenizer::content_tokens(&n.content)
+                    .into_iter()
+                    .map(|t| if t == "user" { "player".to_string() } else { t })
+                    .collect();
+                (
+                    n.id,
+                    norm_tokens,
+                    n.weight,
+                    n.access_count,
+                    n.content.to_lowercase(),
+                )
+            })
+            .collect();
+        facts.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut redirect: HashMap<u64, u64> = HashMap::new();
+        let mut kept: Vec<(u64, Vec<String>, String)> = Vec::new();
+        let mut merged_facts = 0usize;
+
+        for (id, tokens, _w, _acc, low) in facts {
+            if tokens.is_empty() {
+                continue;
+            }
+            let polarity = fact_polarity_key(&low);
+            let matched_winner = kept.iter().find(|(kid, ktoks, klow)| {
+                !contradicted_pairs.contains(&(id, *kid))
+                    && fact_polarity_key(klow) == polarity
+                    && tokenizer::jaccard_similarity(ktoks, &tokens) >= threshold
+            });
+
+            if let Some(&(winner_id, _, _)) = matched_winner {
+                redirect.insert(id, winner_id);
+                merged_facts += 1;
+                if let (Some(loser), Some(mut winner)) = (
+                    self.nodes.get(&id).cloned(),
+                    self.nodes.get(&winner_id).cloned(),
+                ) {
+                    winner.weight = (winner.weight + loser.weight * 0.25).min(MAX_NODE_WEIGHT);
+                    winner.access_count += loser.access_count;
+                    Self::merge_tags(&mut winner.tags, loser.tags);
+                    self.nodes.insert(winner_id, winner);
+                }
+            } else {
+                kept.push((id, tokens, low));
+            }
+        }
+
+        if redirect.is_empty() {
+            return MaintenanceReport {
+                removed_nodes: 0,
+                merged_facts: 0,
+                removed_edges: 0,
+            };
+        }
+
+        for loser_id in redirect.keys() {
+            self.nodes.remove(loser_id);
+        }
+
+        let old_edge_count = self.edges.len();
+        let mut new_edges: Vec<Edge> = Vec::with_capacity(old_edge_count);
+        let mut seen: HashMap<(u64, u64, EdgeKind), usize> = HashMap::new();
+
+        for mut edge in std::mem::take(&mut self.edges) {
+            if let Some(&target) = redirect.get(&edge.from) {
+                edge.from = target;
+            }
+            if let Some(&target) = redirect.get(&edge.to) {
+                edge.to = target;
+            }
+            if edge.from == edge.to
+                || !self.nodes.contains_key(&edge.from)
+                || !self.nodes.contains_key(&edge.to)
+            {
+                continue;
+            }
+            let key = (edge.from, edge.to, edge.kind);
+            if let Some(&idx) = seen.get(&key) {
+                new_edges[idx].weight =
+                    (new_edges[idx].weight + edge.weight * 0.25).min(MAX_EDGE_WEIGHT);
+                new_edges[idx].reinforcement += edge.reinforcement;
+            } else {
+                let idx = new_edges.len();
+                seen.insert(key, idx);
+                new_edges.push(edge);
+            }
+        }
+
+        let removed_edges = old_edge_count.saturating_sub(new_edges.len());
+        self.edges = new_edges;
+        self.rebuild_indexes();
+
+        MaintenanceReport {
+            removed_nodes: redirect.len(),
+            merged_facts,
+            removed_edges,
+        }
+    }
+
+    /// Prunes low-weight stale nodes below `min_weight` while preserving pinned nodes,
+    /// canon lore, active quests, player identity nodes, and frequently accessed hubs.
+    pub fn prune_stale(&mut self, min_weight: f64) -> MaintenanceReport {
+        let cutoff = if min_weight.is_finite() {
+            min_weight.max(0.0)
+        } else {
+            0.5
+        };
+
+        let to_remove: HashSet<u64> = self
+            .nodes
+            .values()
+            .filter(|n| n.weight < cutoff && !is_protected_node(n) && n.access_count < 3)
+            .map(|n| n.id)
+            .collect();
+
+        if to_remove.is_empty() {
+            return MaintenanceReport {
+                removed_nodes: 0,
+                merged_facts: 0,
+                removed_edges: 0,
+            };
+        }
+
+        for id in &to_remove {
+            self.nodes.remove(id);
+        }
+
+        let old_edge_count = self.edges.len();
+        self.edges
+            .retain(|e| !to_remove.contains(&e.from) && !to_remove.contains(&e.to));
+        let removed_edges = old_edge_count.saturating_sub(self.edges.len());
+        self.rebuild_indexes();
+
+        MaintenanceReport {
+            removed_nodes: to_remove.len(),
+            merged_facts: 0,
+            removed_edges,
+        }
+    }
+
+    /// Detects lightweight regional/thematic communities via deterministic label propagation
+    /// over `Entity`, `Topic`, and `Fact` nodes.
+    pub fn communities(&self, min_size: usize) -> Vec<CommunitySummary> {
+        let mut eligible: Vec<u64> = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n.kind, NodeKind::Entity | NodeKind::Topic | NodeKind::Fact))
+            .map(|n| n.id)
+            .collect();
+        eligible.sort_unstable();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let eligible_set: HashSet<u64> = eligible.iter().copied().collect();
+
+        // Build undirected weighted neighbor lists excluding generic meta-topics.
+        let mut adj: HashMap<u64, Vec<(u64, f64)>> = HashMap::new();
+        for edge in &self.edges {
+            if !eligible_set.contains(&edge.from) || !eligible_set.contains(&edge.to) {
+                continue;
+            }
+            if edge.kind == EdgeKind::Contradicts {
+                continue;
+            }
+            let from_noise = self
+                .nodes
+                .get(&edge.from)
+                .map_or(false, |n| is_meta_hub_node(n));
+            let to_noise = self
+                .nodes
+                .get(&edge.to)
+                .map_or(false, |n| is_meta_hub_node(n));
+            if from_noise || to_noise {
+                continue;
+            }
+            adj.entry(edge.from)
+                .or_default()
+                .push((edge.to, edge.weight));
+            adj.entry(edge.to)
+                .or_default()
+                .push((edge.from, edge.weight));
+        }
+
+        let mut labels: HashMap<u64, u64> = eligible.iter().map(|&id| (id, id)).collect();
+        for _ in 0..6 {
+            let mut changed = false;
+            for &id in &eligible {
+                let Some(nbrs) = adj.get(&id) else {
+                    continue;
+                };
+                if nbrs.is_empty() {
+                    continue;
+                }
+                let mut scores: HashMap<u64, f64> = HashMap::new();
+                for &(nid, w) in nbrs {
+                    if let Some(&lbl) = labels.get(&nid) {
+                        *scores.entry(lbl).or_insert(0.0) += w;
+                    }
+                }
+                if let Some((best_lbl, _)) = scores
+                    .into_iter()
+                    .max_by(|(l1, s1), (l2, s2)| s1.total_cmp(s2).then_with(|| l2.cmp(l1)))
+                {
+                    if labels.get(&id).copied() != Some(best_lbl) {
+                        labels.insert(id, best_lbl);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (nid, lbl) in labels {
+            groups.entry(lbl).or_default().push(nid);
+        }
+
+        let mut raw_groups: Vec<Vec<u64>> = groups
+            .into_values()
+            .filter(|g| g.len() >= min_size.max(1))
+            .collect();
+        raw_groups.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+
+        raw_groups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, member_ids)| {
+                let mut members: Vec<&Node> = member_ids
+                    .iter()
+                    .filter_map(|id| self.nodes.get(id))
+                    .collect();
+                members.sort_by(|a, b| {
+                    b.weight
+                        .total_cmp(&a.weight)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+
+                let title = members
+                    .iter()
+                    .find(|n| n.kind == NodeKind::Entity && !is_meta_hub_node(n))
+                    .or_else(|| members.iter().find(|n| n.kind == NodeKind::Topic && !is_meta_hub_node(n)))
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| format!("Cluster {}", idx + 1));
+
+                let key_entities: Vec<String> = members
+                    .iter()
+                    .filter(|n| {
+                        matches!(n.kind, NodeKind::Entity | NodeKind::Topic) && !is_meta_hub_node(n)
+                    })
+                    .take(5)
+                    .map(|n| n.label.clone())
+                    .collect();
+
+                let sample_fact = members
+                    .iter()
+                    .find(|n| n.kind == NodeKind::Fact)
+                    .map(|n| truncate_chars(&n.content, 96));
+
+                CommunitySummary {
+                    id: idx + 1,
+                    title,
+                    node_count: members.len(),
+                    key_entities,
+                    sample_fact,
+                }
+            })
+            .collect()
+    }
+
+    pub fn format_communities(&self) -> String {
+        let comms = self.communities(2);
+        if comms.is_empty() {
+            return "No multi-node communities detected yet.".to_string();
+        }
+        let mut out = format!("World Graph Communities ({}):\n", comms.len());
+        for c in comms.iter().take(10) {
+            let keys = if c.key_entities.is_empty() {
+                "none".to_string()
+            } else {
+                c.key_entities.join(", ")
+            };
+            out.push_str(&format!(
+                "  {}. {} ({} nodes) [{}]",
+                c.id, c.title, c.node_count, keys
+            ));
+            if let Some(fact) = &c.sample_fact {
+                out.push_str(&format!("\n     sample: {fact}"));
+            }
+            out.push('\n');
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Exports the graph as valid Graphviz DOT markup for visual world-map inspection.
+    pub fn export_dot(&self, include_turns: bool, include_concepts: bool) -> String {
+        let mut out = String::from("digraph WorldGraph {\n  rankdir=LR;\n  node [fontname=\"Helvetica\", fontsize=10];\n  edge [fontname=\"Helvetica\", fontsize=8];\n");
+
+        let mut kept_ids: HashSet<u64> = HashSet::new();
+        let mut nodes: Vec<&Node> = self.nodes.values().collect();
+        nodes.sort_by_key(|n| n.id);
+
+        for node in nodes {
+            let keep = match node.kind {
+                NodeKind::Turn => include_turns,
+                NodeKind::Concept => include_concepts,
+                NodeKind::Entity | NodeKind::Topic | NodeKind::Fact => true,
+            };
+            if !keep {
+                continue;
+            }
+            kept_ids.insert(node.id);
+            let superseded = node.tags.iter().any(|t| t == "superseded");
+            let (shape, color) = match node.kind {
+                NodeKind::Entity => ("box", "#ffe8a3"),
+                NodeKind::Topic => ("ellipse", "#dcd6f7"),
+                NodeKind::Fact => {
+                    if superseded {
+                        ("note", "#e2e2e2")
+                    } else {
+                        ("note", "#d4edda")
+                    }
+                }
+                NodeKind::Concept => ("diamond", "#e7f1ff"),
+                NodeKind::Turn => ("plaintext", "#f8f9fa"),
+            };
+            let display_label = truncate_chars(&node.label.replace('\n', " "), 40);
+            out.push_str(&format!(
+                "  n{} [label=\"{}\", shape={}, style=filled, fillcolor=\"{}\"];\n",
+                node.id,
+                dot_escape(&display_label),
+                shape,
+                color
+            ));
+        }
+
+        let mut edges: Vec<&Edge> = self.edges.iter().collect();
+        edges.sort_by(|a, b| {
+            a.from
+                .cmp(&b.from)
+                .then_with(|| a.to.cmp(&b.to))
+                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+        });
+        for edge in edges {
+            if !kept_ids.contains(&edge.from) || !kept_ids.contains(&edge.to) {
+                continue;
+            }
+            let (color, style) = match edge.kind {
+                EdgeKind::AlliedWith => ("#2b8a3e", "bold"),
+                EdgeKind::HostileTo => ("#c92a2a", "bold"),
+                EdgeKind::Contradicts => ("#a61e4d", "dashed"),
+                EdgeKind::QuestFor => ("#d9480f", "bold"),
+                EdgeKind::LocatedIn => ("#1864ab", "solid"),
+                EdgeKind::Carries => ("#0b7285", "solid"),
+                EdgeKind::Knows => ("#5c940d", "solid"),
+                EdgeKind::IsA => ("#5f3dc4", "solid"),
+                EdgeKind::Prefers => ("#862e9c", "solid"),
+                _ => ("#666666", "solid"),
+            };
+            out.push_str(&format!(
+                "  n{} -> n{} [label=\"{}\", color=\"{}\", style={}];\n",
+                edge.from,
+                edge.to,
+                dot_escape(edge.kind.as_str()),
+                color,
+                style
+            ));
+        }
+
+        out.push_str("}\n");
+        out
+    }
+
+    /// Exports the world graph (entities, topics, facts, and typed relations) to a DOT file.
+    pub fn export_dot_to_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.export_dot(false, false))
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.outgoing.clear();
+        self.incoming.clear();
+        self.edge_index.clear();
+        self.label_index.clear();
+        self.fact_index.clear();
+
+        for node in self.nodes.values() {
+            match node.kind {
+                NodeKind::Concept | NodeKind::Entity | NodeKind::Topic => {
+                    self.label_index
+                        .insert((node.kind, canonical_label_key(node.kind, &node.label)), node.id);
+                }
+                NodeKind::Fact => {
+                    self.fact_index.insert(node.content.to_lowercase(), node.id);
+                }
+                NodeKind::Turn => {}
+            }
+        }
+
+        for (idx, edge) in self.edges.iter().enumerate() {
+            self.edge_index.insert((edge.from, edge.to, edge.kind), idx);
+            self.outgoing.entry(edge.from).or_default().push(idx);
+            self.incoming.entry(edge.to).or_default().push(idx);
+        }
+    }
+}
+
+fn is_protected_node(node: &Node) -> bool {
+    node.tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "pinned" | "canon" | "active-quest" | "quest" | "identity" | "player"
+        )
+    })
+}
+
+fn is_meta_hub_node(node: &Node) -> bool {
+    matches!(
+        node.label.to_ascii_lowercase().as_str(),
+        "user-memory" | "user-taught" | "rp" | "player" | "location" | "npc" | "item" | "inventory" | "character" | "identity" | "preference" | "self" | "mechanics" | "custom"
+    )
+}
+
+fn fact_polarity_key(low: &str) -> &'static str {
+    if low.contains("dropped") || low.contains("no longer") || low.contains("lost ") {
+        "neg_inv"
+    } else if low.contains("carries") || low.contains("carrying") {
+        "pos_inv"
+    } else if low.contains("hostile") || low.contains("distrusts") || low.contains("attacks") {
+        "neg_disp"
+    } else if low.contains("trusts") || low.contains("ally") || low.contains("allied") {
+        "pos_disp"
+    } else {
+        "neutral"
+    }
+}
+
+fn dot_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Extracts typed RP relations (`LocatedIn`, `Carries`, `AlliedWith`, `HostileTo`,
+/// `QuestFor`, `Knows`, `IsA`, `Prefers`) from natural-language RP text.
+pub fn extract_rp_relations(text: &str) -> Vec<ExtractedRelation> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_rel = |subj: &str, sk: NodeKind, rel: EdgeKind, obj: &str, ok: NodeKind| {
+        let s = strip_leading_article(clean_clause_tail(subj));
+        let o = strip_leading_article(clean_clause_tail(obj));
+        if s.is_empty() || o.is_empty() || s.eq_ignore_ascii_case(o) {
+            return;
+        }
+        if s.split_whitespace().count() > 6 || o.split_whitespace().count() > 8 {
+            return;
+        }
+        let key = (s.to_lowercase(), rel, o.to_lowercase());
+        if seen.insert(key) {
+            out.push(ExtractedRelation {
+                subject: s.to_string(),
+                subject_kind: sk,
+                relation: rel,
+                object: o.to_string(),
+                object_kind: ok,
+            });
+        }
+    };
+
+    for raw_chunk in text.split_inclusive(['.', '!', '?', '\n']) {
+        let trimmed = raw_chunk.trim().trim_matches('*').trim();
+        if trimmed.is_empty() || trimmed.ends_with('?') {
+            continue;
+        }
+        let sentence = trimmed
+            .trim_end_matches(['.', '!', '\n', '*'])
+            .trim_start_matches('*')
+            .trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        let lower = sentence.to_ascii_lowercase();
+
+        // Player meets NPC (optionally "at <place>").
+        for prefix in ["i meet ", "i met ", "i talk to ", "i speak with ", "i speak to "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                let tail = clean_clause_tail(rest);
+                let tail_low = tail.to_ascii_lowercase();
+                if let Some((npc, loc)) = split_on_first_ci(tail, &tail_low, &[" at ", " in ", " near "]) {
+                    push_rel("player", NodeKind::Entity, EdgeKind::Knows, npc, NodeKind::Entity);
+                    push_rel(npc, NodeKind::Entity, EdgeKind::LocatedIn, loc, NodeKind::Entity);
+                } else {
+                    push_rel("player", NodeKind::Entity, EdgeKind::Knows, tail, NodeKind::Entity);
+                }
+            }
+        }
+
+        // Player enters / travels to location.
+        for prefix in [
+            "i enter ",
+            "i entered ",
+            "i go to ",
+            "i went to ",
+            "i travel to ",
+            "i walk into ",
+            "i head to ",
+        ] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::LocatedIn, rest, NodeKind::Entity);
+            }
+        }
+
+        // Player picks up / carries item.
+        for prefix in [
+            "i pick up ",
+            "i picked up ",
+            "i carry ",
+            "i am carrying ",
+            "i'm carrying ",
+            "i take ",
+            "i grab ",
+        ] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::Carries, rest, NodeKind::Entity);
+            }
+        }
+
+        // Player role IsA.
+        for prefix in ["i am a ", "i'm a ", "i am an ", "i'm an "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                let role = clean_clause_tail(rest);
+                let role_low = role.to_ascii_lowercase();
+                if !["little ", "bit ", "lot ", "very "]
+                    .iter()
+                    .any(|p| role_low.starts_with(p))
+                {
+                    push_rel("player", NodeKind::Entity, EdgeKind::IsA, role, NodeKind::Concept);
+                }
+            }
+        }
+
+        // Player preferences.
+        for prefix in ["i prefer ", "i like ", "i love ", "i enjoy "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::Prefers, rest, NodeKind::Concept);
+            }
+        }
+
+        // Player allies / befriends / trusts NPC.
+        for prefix in ["i ally with ", "i befriend ", "i trust "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::AlliedWith, rest, NodeKind::Entity);
+            }
+        }
+
+        // Player attacks / fights / distrusts NPC.
+        for prefix in ["i attack ", "i fight ", "i distrust ", "i betray "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::HostileTo, rest, NodeKind::Entity);
+            }
+        }
+
+        // Quest patterns.
+        for prefix in ["i accept the quest to ", "i accept quest ", "quest: ", "i seek "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                push_rel("player", NodeKind::Entity, EdgeKind::QuestFor, rest, NodeKind::Fact);
+            }
+        }
+
+        // Third-party patterns: "<X> trusts me", "<X> is hostile to me", "<X> is in <Y>", "<X> is a <Y>".
+        for (pat, rel, obj_is_player, ok) in [
+            (" trusts me", EdgeKind::AlliedWith, true, NodeKind::Entity),
+            (" is loyal to me", EdgeKind::AlliedWith, true, NodeKind::Entity),
+            (" is my ally", EdgeKind::AlliedWith, true, NodeKind::Entity),
+            (" hates me", EdgeKind::HostileTo, true, NodeKind::Entity),
+            (" distrusts me", EdgeKind::HostileTo, true, NodeKind::Entity),
+            (" attacks me", EdgeKind::HostileTo, true, NodeKind::Entity),
+            (" is hostile to me", EdgeKind::HostileTo, true, NodeKind::Entity),
+            (" is allied with ", EdgeKind::AlliedWith, false, NodeKind::Entity),
+            (" is hostile to ", EdgeKind::HostileTo, false, NodeKind::Entity),
+            (" knows ", EdgeKind::Knows, false, NodeKind::Entity),
+            (" prefers ", EdgeKind::Prefers, false, NodeKind::Concept),
+            (" is located in ", EdgeKind::LocatedIn, false, NodeKind::Entity),
+            (" is in ", EdgeKind::LocatedIn, false, NodeKind::Entity),
+            (" is at ", EdgeKind::LocatedIn, false, NodeKind::Entity),
+            (" is a ", EdgeKind::IsA, false, NodeKind::Concept),
+            (" is an ", EdgeKind::IsA, false, NodeKind::Concept),
+        ] {
+            if let Some(pos) = lower.find(pat) {
+                let subj = sentence[..pos].trim();
+                if subj.is_empty()
+                    || subj.eq_ignore_ascii_case("i")
+                    || subj.eq_ignore_ascii_case("this")
+                    || subj.eq_ignore_ascii_case("that")
+                    || subj.eq_ignore_ascii_case("it")
+                    || subj.to_ascii_lowercase().starts_with("user")
+                    || subj.to_ascii_lowercase().starts_with("the player")
+                    || subj.split_whitespace().count() > 4
+                {
+                    continue;
+                }
+                let obj = if obj_is_player {
+                    "player"
+                } else {
+                    sentence[pos + pat.len()..].trim()
+                };
+                push_rel(subj, NodeKind::Entity, rel, obj, ok);
+            }
+        }
+    }
+
+    out
+}
+
+fn split_on_first_ci<'a>(text: &'a str, lower: &str, seps: &[&str]) -> Option<(&'a str, &'a str)> {
+    let mut best: Option<(usize, usize)> = None;
+    for sep in seps {
+        if let Some(pos) = lower.find(sep) {
+            match best {
+                None => best = Some((pos, sep.len())),
+                Some((bp, _)) if pos < bp => best = Some((pos, sep.len())),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(pos, len)| (text[..pos].trim(), text[pos + len..].trim()))
+}
+
+fn extract_dropped_items(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_chunk in text.split_inclusive(['.', '!', '?', '\n']) {
+        let sentence = raw_chunk
+            .trim()
+            .trim_matches('*')
+            .trim_end_matches(['.', '!', '\n'])
+            .trim();
+        for prefix in ["i drop ", "i dropped ", "drop ", "i leave "] {
+            if let Some(rest) = find_prefix_ci(sentence, prefix) {
+                let item = clean_clause_tail(rest);
+                if !item.is_empty() && item.split_whitespace().count() <= 8 {
+                    out.push(item.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 struct ExtractedFact {
@@ -1702,5 +2909,106 @@ mod tests {
         assert!(carry_hits
             .iter()
             .any(|(_, n, _)| n.kind == NodeKind::Fact && n.content.contains("User carries")));
+    }
+
+    #[test]
+    fn stage3_edge_kinds_round_trip_and_persist() {
+        for kind in [
+            EdgeKind::LocatedIn,
+            EdgeKind::Carries,
+            EdgeKind::AlliedWith,
+            EdgeKind::HostileTo,
+            EdgeKind::QuestFor,
+            EdgeKind::Knows,
+            EdgeKind::IsA,
+            EdgeKind::Prefers,
+            EdgeKind::Contradicts,
+        ] {
+            assert_eq!(EdgeKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(EdgeKind::parse(&kind.to_string().to_uppercase()), Some(kind));
+        }
+
+        let mut g = KnowledgeGraph::new();
+        let t1 = g.record_turn("user", "I meet Mira at the Starlight Market. Mira trusts me.", None);
+        let _ = g.record_turn("user", "I accept the quest to recover the Cipher Key.", Some(t1));
+
+        let path = unique_temp_path("stage3/graph.db");
+        g.save_to_file(&path).expect("save should succeed");
+        let loaded = KnowledgeGraph::load_from_file(&path).expect("load should succeed");
+        if let Some(dir) = path.parent().and_then(|p| p.parent()) {
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        assert_eq!(loaded.npc_disposition("Mira").map(|(s, _)| s), Some("allied"));
+        assert!(loaded.edges().iter().any(|e| e.kind == EdgeKind::LocatedIn));
+        assert!(loaded.edges().iter().any(|e| e.kind == EdgeKind::Knows));
+        assert!(loaded.edges().iter().any(|e| e.kind == EdgeKind::QuestFor));
+        assert!(!loaded.active_quests().is_empty());
+    }
+
+    #[test]
+    fn contradiction_detection_resolves_by_recency() {
+        let mut g = KnowledgeGraph::new();
+        let t1 = g.record_turn("user", "Mira trusts me.", None);
+        assert_eq!(g.npc_disposition("Mira").map(|(s, _)| s), Some("allied"));
+
+        let _t2 = g.record_turn("user", "Mira hates me.", Some(t1));
+        assert_eq!(g.npc_disposition("Mira").map(|(s, _)| s), Some("hostile"));
+        assert!(!g.contradictions().is_empty());
+        assert!(g.edges().iter().any(|e| e.kind == EdgeKind::Contradicts));
+
+        // Dropping a carried item supersedes the prior Carries edge.
+        let t3 = g.record_turn("user", "I pick up the brass lantern.", None);
+        assert!(g.edges().iter().any(|e| e.kind == EdgeKind::Carries));
+        let _t4 = g.record_turn("user", "I drop the brass lantern.", Some(t3));
+        assert!(!g.edges().iter().any(|e| e.kind == EdgeKind::Carries));
+    }
+
+    #[test]
+    fn consolidate_duplicates_and_prune_preserve_pinned_and_quests() {
+        let mut g = KnowledgeGraph::new();
+        let f1 = g.record_fact("The player visited the Lantern and Anchor Tavern.", vec!["location".into()]);
+        let _f2 = g.record_fact("User visited the Lantern and Anchor Tavern", vec!["location".into()]);
+        let pinned_id = g.record_fact("Secret vault passcode is amethyst.", vec!["canon".into()]);
+        g.pin_node(pinned_id);
+        let quest_id = g.record_fact("Find the three bronze cipher fragments.", vec!["quest".into(), "active-quest".into()]);
+        let stale_id = g.add_node(NodeKind::Concept, "ephemeral", "ephemeral", 0.2, vec![]);
+
+        let cons = g.consolidate_duplicates(0.75);
+        assert!(cons.merged_facts >= 1, "expected duplicate visit facts merged");
+        assert!(g.get_node(f1).is_some() || g.stats().fact_count == 3);
+
+        g.apply_decay(0.2, 0.1);
+        let pruned = g.prune_stale(0.5);
+        assert!(pruned.removed_nodes >= 1);
+        assert!(g.get_node(stale_id).is_none());
+        assert!(g.get_node(pinned_id).is_some(), "pinned canon must survive pruning");
+        assert!(g.get_node(quest_id).is_some(), "active quest must survive pruning");
+    }
+
+    #[test]
+    fn communities_and_dot_export_work() {
+        let mut g = KnowledgeGraph::new();
+        g.record_fact("Mara Voss runs the Lantern and Anchor Tavern.", vec!["tavern".into()]);
+        g.record_fact("The Lantern and Anchor Tavern serves spiced ale.", vec!["tavern".into()]);
+        g.record_turn("user", "I meet Mara Voss at the Lantern and Anchor Tavern. Mara Voss trusts me.", None);
+
+        let comms = g.communities(2);
+        assert!(!comms.is_empty());
+        assert!(g.format_communities().contains("nodes"));
+
+        let dot = g.export_dot(false, false);
+        assert!(dot.starts_with("digraph WorldGraph {"));
+        assert!(dot.contains("->"));
+        assert!(dot.contains("allied_with"));
+        assert!(dot.trim_end().ends_with('}'));
+
+        let path = unique_temp_path("map/world.dot");
+        g.export_dot_to_file(&path).expect("DOT export should succeed");
+        let saved = fs::read_to_string(&path).expect("read DOT file");
+        assert!(saved.contains("digraph WorldGraph"));
+        if let Some(dir) = path.parent().and_then(|p| p.parent()) {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

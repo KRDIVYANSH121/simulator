@@ -340,6 +340,69 @@ fn handle_command(
         "/inventory" | "/inv" => {
             println!("{}", engine.character.format_inventory());
         }
+        "/quests" => {
+            println!("{}", engine.graph.format_quests());
+        }
+        "/npcs" => {
+            println!("{}", engine.graph.format_npcs());
+        }
+        "/conflicts" | "/contradictions" => {
+            println!("{}", engine.graph.format_contradictions());
+        }
+        "/communities" => {
+            println!("{}", engine.graph.format_communities());
+        }
+        "/export-dot" => {
+            if rest.is_empty() {
+                println!("Usage: /export-dot <file.dot>");
+                return Ok(false);
+            }
+            let path = Path::new(rest);
+            match engine.graph.export_dot_to_file(path) {
+                Ok(()) => {
+                    println!("Exported Graphviz DOT world map to {}.", path.display());
+                }
+                Err(e) => {
+                    println!("Failed to export DOT map to {}: {e}", path.display());
+                }
+            }
+        }
+        "/prune" => {
+            let min_weight = if rest.is_empty() {
+                0.5
+            } else {
+                match rest.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        println!("Usage: /prune [non-negative-min-weight]");
+                        return Ok(false);
+                    }
+                }
+            };
+            let report = engine.graph.prune_stale(min_weight);
+            println!(
+                "Pruned {} stale nodes and {} edges below weight {min_weight:.2} (pinned canon & active quests preserved).",
+                report.removed_nodes, report.removed_edges
+            );
+        }
+        "/consolidate" => {
+            let threshold = if rest.is_empty() {
+                0.80
+            } else {
+                match rest.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.5..=1.0).contains(&v) => v,
+                    _ => {
+                        println!("Usage: /consolidate [similarity-threshold 0.5..=1.0]");
+                        return Ok(false);
+                    }
+                }
+            };
+            let report = engine.graph.consolidate_duplicates(threshold);
+            println!(
+                "Consolidated {} duplicate facts (removed {} nodes, {} redundant edges at threshold={threshold:.2}).",
+                report.merged_facts, report.removed_nodes, report.removed_edges
+            );
+        }
         "/graph" => {
             let limit = if rest.is_empty() {
                 DEFAULT_GRAPH_LIMIT
@@ -569,6 +632,13 @@ Interactive roleplay & memory commands:
   /stats            Show local lore model, world graph, and character statistics
   /sheet            Display your persistent character sheet (stats, traits, gear, location)
   /inventory        Display items currently in your pack (/inv alias supported)
+  /quests           List active quests and rumors from the world graph
+  /npcs             List tracked NPCs and their dispositions (allied, hostile, known)
+  /conflicts        Show detected canon contradictions resolved by recency
+  /communities      Summarize clustered regions and lore themes in the world graph
+  /export-dot <f>   Export the world graph as a Graphviz DOT map file
+  /prune [w]        Prune stale nodes below weight w (default: 0.50; keeps pinned/quests)
+  /consolidate [t]  Merge duplicate facts above Jaccard threshold t (default: 0.80)
   /graph [n]        Show a summary of up to n world graph nodes (default: {DEFAULT_GRAPH_LIMIT})
   /search <query>   Run spreading-activation recall over lore and story memory
   /teach <fact>     Store canon world lore or a note in graph memory + local model
