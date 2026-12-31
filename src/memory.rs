@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tokenizer;
 
 const FILE_HEADER: &str = "GRAPH_CHAT_MEMORY\t1";
+const FILE_HEADER_V2: &str = "GRAPH_CHAT_MEMORY\t2\tCOMPACT";
 const REVERSE_EDGE_DISCOUNT: f64 = 0.55;
 const MIN_PROPAGATION_ENERGY: f64 = 1e-4;
 const MAX_NODE_WEIGHT: f64 = 10.0;
@@ -166,6 +167,7 @@ pub struct ActivatedNode {
     pub score: f64,
     pub hops: usize,
     pub via_edge: Option<EdgeKind>,
+    pub path: Vec<u64>,
 }
 
 /// A canon contradiction detected between a newer claim and an older graph edge/fact.
@@ -559,6 +561,7 @@ impl KnowledgeGraph {
         let mut scores: HashMap<u64, f64> = HashMap::new();
         let mut hops_map: HashMap<u64, usize> = HashMap::new();
         let mut via_map: HashMap<u64, Option<EdgeKind>> = HashMap::new();
+        let mut parent_map: HashMap<u64, u64> = HashMap::new();
         let mut current_layer: Vec<u64> = Vec::new();
 
         for &seed in seeds {
@@ -576,7 +579,7 @@ impl KnowledgeGraph {
 
         for hop in 0..max_hops {
             let mut next_scores: HashMap<u64, f64> = HashMap::new();
-            let mut next_via: HashMap<u64, (f64, EdgeKind)> = HashMap::new();
+            let mut next_via: HashMap<u64, (f64, EdgeKind, u64)> = HashMap::new();
 
             for &node_id in &current_layer {
                 let energy = scores.get(&node_id).copied().unwrap_or(0.0);
@@ -603,12 +606,13 @@ impl KnowledgeGraph {
                     let entry = next_scores.entry(target).or_insert(0.0);
                     *entry = (*entry + delta).min(10.0);
                     match next_via.get_mut(&target) {
-                        Some((best_d, best_kind)) if delta > *best_d => {
+                        Some((best_d, best_kind, best_parent)) if delta > *best_d => {
                             *best_d = delta;
                             *best_kind = edge.kind;
+                            *best_parent = node_id;
                         }
                         None => {
-                            next_via.insert(target, (delta, edge.kind));
+                            next_via.insert(target, (delta, edge.kind, node_id));
                         }
                         _ => {}
                     }
@@ -628,12 +632,13 @@ impl KnowledgeGraph {
                     let entry = next_scores.entry(target).or_insert(0.0);
                     *entry = (*entry + delta).min(10.0);
                     match next_via.get_mut(&target) {
-                        Some((best_d, best_kind)) if delta > *best_d => {
+                        Some((best_d, best_kind, best_parent)) if delta > *best_d => {
                             *best_d = delta;
                             *best_kind = edge.kind;
+                            *best_parent = node_id;
                         }
                         None => {
-                            next_via.insert(target, (delta, edge.kind));
+                            next_via.insert(target, (delta, edge.kind, node_id));
                         }
                         _ => {}
                     }
@@ -648,8 +653,9 @@ impl KnowledgeGraph {
             for (nid, s) in next_scores {
                 scores.insert(nid, s);
                 hops_map.insert(nid, hop + 1);
-                if let Some((_d, kind)) = next_via.get(&nid) {
-                    via_map.insert(nid, Some(*kind));
+                if let Some(&(_d, kind, parent)) = next_via.get(&nid) {
+                    via_map.insert(nid, Some(kind));
+                    parent_map.insert(nid, parent);
                 }
                 next_layer.push(nid);
             }
@@ -659,11 +665,26 @@ impl KnowledgeGraph {
 
         let mut results: Vec<ActivatedNode> = scores
             .into_iter()
-            .map(|(node_id, score)| ActivatedNode {
-                node_id,
-                score,
-                hops: hops_map.get(&node_id).copied().unwrap_or(0),
-                via_edge: via_map.get(&node_id).copied().flatten(),
+            .map(|(node_id, score)| {
+                let mut path = vec![node_id];
+                let mut cursor = node_id;
+                let mut guard = 0usize;
+                while let Some(&p) = parent_map.get(&cursor) {
+                    path.push(p);
+                    cursor = p;
+                    guard += 1;
+                    if guard > max_hops + 2 {
+                        break;
+                    }
+                }
+                path.reverse();
+                ActivatedNode {
+                    node_id,
+                    score,
+                    hops: hops_map.get(&node_id).copied().unwrap_or(0),
+                    via_edge: via_map.get(&node_id).copied().flatten(),
+                    path,
+                }
             })
             .collect();
 
@@ -677,6 +698,40 @@ impl KnowledgeGraph {
         results
     }
 
+    /// Formats a node-ID path into a human-readable `"A --edge--> B --edge--> C"` explanation.
+    pub fn explain_path(&self, path: &[u64]) -> String {
+        if path.is_empty() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        for (i, &nid) in path.iter().enumerate() {
+            let label = self
+                .nodes
+                .get(&nid)
+                .map(|n| truncate_chars(&n.label.replace('\n', " "), 28))
+                .unwrap_or_else(|| format!("#{nid}"));
+            if i == 0 {
+                parts.push(label);
+            } else {
+                let prev = path[i - 1];
+                let edge_label = self
+                    .edges
+                    .iter()
+                    .find(|e| e.from == prev && e.to == nid)
+                    .map(|e| e.kind.as_str())
+                    .or_else(|| {
+                        self.edges
+                            .iter()
+                            .find(|e| e.from == nid && e.to == prev)
+                            .map(|e| e.kind.as_str())
+                    })
+                    .unwrap_or("linked_to");
+                parts.push(format!("--{edge_label}--> {label}"));
+            }
+        }
+        parts.join(" ")
+    }
+
     /// Retrieves relevant nodes using cosine TF similarity, label match boosts,
     /// and multi-hop spreading activation from the top seed matches.
     pub fn retrieve_relevant(
@@ -685,6 +740,19 @@ impl KnowledgeGraph {
         max_hops: usize,
         top_k: usize,
     ) -> Vec<(f64, &Node, usize)> {
+        self.retrieve_relevant_with_paths(query, max_hops, top_k)
+            .into_iter()
+            .map(|(score, node, hops, _path)| (score, node, hops))
+            .collect()
+    }
+
+    /// Retrieves relevant nodes together with their spreading-activation node-ID paths.
+    pub fn retrieve_relevant_with_paths(
+        &self,
+        query: &str,
+        max_hops: usize,
+        top_k: usize,
+    ) -> Vec<(f64, &Node, usize, Vec<u64>)> {
         if top_k == 0 || self.nodes.is_empty() {
             return Vec::new();
         }
@@ -794,7 +862,7 @@ impl KnowledgeGraph {
             top_k.saturating_mul(3).max(16),
         );
 
-        let mut results: Vec<(f64, &Node, usize)> = activated
+        let mut results: Vec<(f64, &Node, usize, Vec<u64>)> = activated
             .into_iter()
             .filter_map(|act| {
                 let node = self.nodes.get(&act.node_id)?;
@@ -815,7 +883,7 @@ impl KnowledgeGraph {
                     1.0
                 };
                 let weight_factor = 0.85 + 0.15 * node.weight.clamp(0.1, 5.0).sqrt();
-                Some((base_score * weight_factor * fact_bonus, node, act.hops))
+                Some((base_score * weight_factor * fact_bonus, node, act.hops, act.path))
             })
             .collect();
 
@@ -912,8 +980,13 @@ impl KnowledgeGraph {
         out
     }
 
-    /// Saves the graph in a lossless escaped line-based TSV format, creating
-    /// parent directories when needed.
+    /// Iterates over all nodes currently stored in the graph.
+    pub fn iter_nodes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.values()
+    }
+
+    /// Saves the graph in compact checksummed v2 format (`GRAPH_CHAT_MEMORY\t2\tCOMPACT`
+    /// with trailing FNV-1a 64-bit `CHECKSUM`), creating parent directories when needed.
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -921,31 +994,36 @@ impl KnowledgeGraph {
             }
         }
 
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-
-        writeln!(writer, "{FILE_HEADER}")?;
-        writeln!(writer, "META\t{}", self.next_id.max(1))?;
+        let mut payload = String::with_capacity(32768);
+        payload.push_str(FILE_HEADER_V2);
+        payload.push('\n');
+        payload.push_str(&format!("M\t{}\n", self.next_id.max(1)));
 
         let mut nodes: Vec<&Node> = self.nodes.values().collect();
         nodes.sort_by_key(|n| n.id);
         for node in nodes {
-            write!(
-                writer,
-                "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            let kcode = node_kind_code(node.kind);
+            let content_enc = if node.content == node.label {
+                "=".to_string()
+            } else {
+                escape_field(&node.content)
+            };
+            let tags_enc: Vec<String> = node
+                .tags
+                .iter()
+                .map(|t| escape_field(t).replace(',', "\\c"))
+                .collect();
+            payload.push_str(&format!(
+                "n\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\n",
                 node.id,
-                node.kind.as_str(),
+                kcode,
                 escape_field(&node.label),
-                escape_field(&node.content),
+                content_enc,
                 node.weight,
                 node.access_count,
                 node.timestamp,
-                node.tags.len()
-            )?;
-            for tag in &node.tags {
-                write!(writer, "\t{}", escape_field(tag))?;
-            }
-            writeln!(writer)?;
+                tags_enc.join(",")
+            ));
         }
 
         let mut edges: Vec<&Edge> = self.edges.iter().collect();
@@ -956,41 +1034,71 @@ impl KnowledgeGraph {
                 .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
         });
         for edge in edges {
-            writeln!(
-                writer,
-                "E\t{}\t{}\t{}\t{}\t{}",
-                edge.from,
-                edge.to,
-                edge.kind.as_str(),
-                edge.weight,
-                edge.reinforcement
-            )?;
+            let ecode = edge_kind_code(edge.kind);
+            if edge.reinforcement == 1 {
+                payload.push_str(&format!(
+                    "e\t{}\t{}\t{}\t{:.2}\n",
+                    edge.from, edge.to, ecode, edge.weight
+                ));
+            } else {
+                payload.push_str(&format!(
+                    "e\t{}\t{}\t{}\t{:.2}\t{}\n",
+                    edge.from, edge.to, ecode, edge.weight, edge.reinforcement
+                ));
+            }
         }
 
+        let checksum = crate::model::fnv1a64(payload.as_bytes());
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(payload.as_bytes())?;
+        writeln!(writer, "CHECKSUM\t{:016x}", checksum)?;
         writer.flush()
     }
 
-    /// Loads a graph previously written with [`KnowledgeGraph::save_to_file`].
+    /// Loads a graph previously written with [`KnowledgeGraph::save_to_file`],
+    /// supporting both v2 compact checksummed and legacy v1 formats.
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
+        let raw = fs::read_to_string(path)?;
+        let (body, expected_checksum) = crate::model::split_and_extract_checksum(&raw)?;
+        if let Some(expected) = expected_checksum {
+            let actual = crate::model::fnv1a64(body.as_bytes());
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "graph checksum mismatch (expected {:016x}, got {:016x})",
+                        expected, actual
+                    ),
+                ));
+            }
+        }
 
+        let mut lines = body.lines();
         let header = lines
             .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty graph file"))??;
-        if header != FILE_HEADER {
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty graph file"))?;
+        let is_v2 = if header == FILE_HEADER_V2 {
+            if expected_checksum.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing CHECKSUM footer in v2 graph file",
+                ));
+            }
+            true
+        } else if header == FILE_HEADER {
+            false
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected graph file header: {header}"),
             ));
-        }
+        };
 
         let mut graph = Self::new();
         let mut max_seen_id = 0u64;
 
-        for (line_idx, line_res) in lines.enumerate() {
-            let line = line_res?;
+        for (line_idx, line) in lines.enumerate() {
             if line.is_empty() {
                 continue;
             }
@@ -998,7 +1106,7 @@ impl KnowledgeGraph {
             let line_no = line_idx + 2;
 
             match fields[0] {
-                "META" => {
+                "META" | "M" => {
                     if fields.len() != 2 {
                         return Err(invalid_data(line_no, "invalid META field count"));
                     }
@@ -1007,7 +1115,7 @@ impl KnowledgeGraph {
                         .map_err(|_| invalid_data(line_no, "invalid META next_id"))?;
                     graph.next_id = graph.next_id.max(parsed_next);
                 }
-                "N" => {
+                "N" if !is_v2 => {
                     if fields.len() < 9 {
                         return Err(invalid_data(line_no, "invalid node field count"));
                     }
@@ -1043,32 +1151,65 @@ impl KnowledgeGraph {
                     }
 
                     max_seen_id = max_seen_id.max(id);
-                    match kind {
-                        NodeKind::Concept | NodeKind::Entity | NodeKind::Topic => {
-                            graph
-                                .label_index
-                                .insert((kind, canonical_label_key(kind, &label)), id);
-                        }
-                        NodeKind::Fact => {
-                            graph.fact_index.insert(content.to_lowercase(), id);
-                        }
-                        NodeKind::Turn => {}
-                    }
-                    graph.nodes.insert(
+                    graph.insert_loaded_node(Node {
                         id,
-                        Node {
-                            id,
-                            kind,
-                            label,
-                            content,
-                            weight,
-                            access_count,
-                            timestamp,
-                            tags,
-                        },
-                    );
+                        kind,
+                        label,
+                        content,
+                        weight,
+                        access_count,
+                        timestamp,
+                        tags,
+                    });
                 }
-                "E" => {
+                "n" if is_v2 => {
+                    if fields.len() != 9 {
+                        return Err(invalid_data(line_no, "invalid compact node field count"));
+                    }
+                    let id: u64 = fields[1]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid node id"))?;
+                    let kind = parse_node_kind_code(fields[2])
+                        .ok_or_else(|| invalid_data(line_no, "invalid node kind code"))?;
+                    let label = unescape_field(fields[3])
+                        .map_err(|e| invalid_data(line_no, &format!("bad node label: {e}")))?;
+                    let content = if fields[4] == "=" {
+                        label.clone()
+                    } else {
+                        unescape_field(fields[4])
+                            .map_err(|e| invalid_data(line_no, &format!("bad node content: {e}")))?
+                    };
+                    let weight: f64 = fields[5]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid node weight"))?;
+                    let access_count: u64 = fields[6]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid node access_count"))?;
+                    let timestamp: u64 = fields[7]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid node timestamp"))?;
+                    let mut tags = Vec::new();
+                    if !fields[8].is_empty() {
+                        for raw_tag in fields[8].split(',') {
+                            let tag = unescape_field(&raw_tag.replace("\\c", ","))
+                                .map_err(|e| invalid_data(line_no, &format!("bad tag: {e}")))?;
+                            tags.push(tag);
+                        }
+                    }
+
+                    max_seen_id = max_seen_id.max(id);
+                    graph.insert_loaded_node(Node {
+                        id,
+                        kind,
+                        label,
+                        content,
+                        weight,
+                        access_count,
+                        timestamp,
+                        tags,
+                    });
+                }
+                "E" if !is_v2 => {
                     if fields.len() != 6 {
                         return Err(invalid_data(line_no, "invalid edge field count"));
                     }
@@ -1086,18 +1227,43 @@ impl KnowledgeGraph {
                     let reinforcement: u64 = fields[5]
                         .parse()
                         .map_err(|_| invalid_data(line_no, "invalid edge reinforcement"))?;
-
-                    let idx = graph.edges.len();
-                    graph.edges.push(Edge {
+                    graph.insert_loaded_edge(Edge {
                         from,
                         to,
                         kind,
                         weight,
                         reinforcement,
                     });
-                    graph.edge_index.insert((from, to, kind), idx);
-                    graph.outgoing.entry(from).or_default().push(idx);
-                    graph.incoming.entry(to).or_default().push(idx);
+                }
+                "e" if is_v2 => {
+                    if fields.len() != 5 && fields.len() != 6 {
+                        return Err(invalid_data(line_no, "invalid compact edge field count"));
+                    }
+                    let from: u64 = fields[1]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid edge from"))?;
+                    let to: u64 = fields[2]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid edge to"))?;
+                    let kind = parse_edge_kind_code(fields[3])
+                        .ok_or_else(|| invalid_data(line_no, "invalid edge kind code"))?;
+                    let weight: f64 = fields[4]
+                        .parse()
+                        .map_err(|_| invalid_data(line_no, "invalid edge weight"))?;
+                    let reinforcement: u64 = if fields.len() == 6 {
+                        fields[5]
+                            .parse()
+                            .map_err(|_| invalid_data(line_no, "invalid edge reinforcement"))?
+                    } else {
+                        1
+                    };
+                    graph.insert_loaded_edge(Edge {
+                        from,
+                        to,
+                        kind,
+                        weight,
+                        reinforcement,
+                    });
                 }
                 other => {
                     return Err(invalid_data(
@@ -1110,6 +1276,29 @@ impl KnowledgeGraph {
 
         graph.next_id = graph.next_id.max(max_seen_id + 1);
         Ok(graph)
+    }
+
+    fn insert_loaded_node(&mut self, node: Node) {
+        match node.kind {
+            NodeKind::Concept | NodeKind::Entity | NodeKind::Topic => {
+                self.label_index
+                    .insert((node.kind, canonical_label_key(node.kind, &node.label)), node.id);
+            }
+            NodeKind::Fact => {
+                self.fact_index.insert(node.content.to_lowercase(), node.id);
+            }
+            NodeKind::Turn => {}
+        }
+        self.nodes.insert(node.id, node);
+    }
+
+    fn insert_loaded_edge(&mut self, edge: Edge) {
+        let idx = self.edges.len();
+        let key = (edge.from, edge.to, edge.kind);
+        self.outgoing.entry(edge.from).or_default().push(idx);
+        self.incoming.entry(edge.to).or_default().push(idx);
+        self.edges.push(edge);
+        self.edge_index.insert(key, idx);
     }
 
     /// Returns a read-only view of all directed edges in the graph.
@@ -2647,6 +2836,68 @@ fn extract_personal_facts(text: &str) -> Vec<ExtractedFact> {
     facts
 }
 
+fn node_kind_code(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Concept => "c",
+        NodeKind::Fact => "f",
+        NodeKind::Turn => "t",
+        NodeKind::Entity => "e",
+        NodeKind::Topic => "o",
+    }
+}
+
+fn parse_node_kind_code(code: &str) -> Option<NodeKind> {
+    match code {
+        "c" => Some(NodeKind::Concept),
+        "f" => Some(NodeKind::Fact),
+        "t" => Some(NodeKind::Turn),
+        "e" => Some(NodeKind::Entity),
+        "o" => Some(NodeKind::Topic),
+        _ => None,
+    }
+}
+
+fn edge_kind_code(kind: EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::RelatedTo => "r",
+        EdgeKind::Mentions => "m",
+        EdgeKind::FollowedBy => "fb",
+        EdgeKind::DerivedFrom => "df",
+        EdgeKind::Supports => "s",
+        EdgeKind::PartOf => "po",
+        EdgeKind::LocatedIn => "li",
+        EdgeKind::Carries => "ca",
+        EdgeKind::AlliedWith => "aw",
+        EdgeKind::HostileTo => "ht",
+        EdgeKind::QuestFor => "qf",
+        EdgeKind::Knows => "kn",
+        EdgeKind::IsA => "ia",
+        EdgeKind::Prefers => "pr",
+        EdgeKind::Contradicts => "ct",
+    }
+}
+
+fn parse_edge_kind_code(code: &str) -> Option<EdgeKind> {
+    match code {
+        "r" => Some(EdgeKind::RelatedTo),
+        "m" => Some(EdgeKind::Mentions),
+        "fb" => Some(EdgeKind::FollowedBy),
+        "df" => Some(EdgeKind::DerivedFrom),
+        "s" => Some(EdgeKind::Supports),
+        "po" => Some(EdgeKind::PartOf),
+        "li" => Some(EdgeKind::LocatedIn),
+        "ca" => Some(EdgeKind::Carries),
+        "aw" => Some(EdgeKind::AlliedWith),
+        "ht" => Some(EdgeKind::HostileTo),
+        "qf" => Some(EdgeKind::QuestFor),
+        "kn" => Some(EdgeKind::Knows),
+        "ia" => Some(EdgeKind::IsA),
+        "pr" => Some(EdgeKind::Prefers),
+        "ct" => Some(EdgeKind::Contradicts),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3011,4 +3262,101 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
     }
+
+    #[test]
+    fn spreading_activation_tracks_paths_and_explains() {
+        let mut g = KnowledgeGraph::new();
+        let player = g.add_node(NodeKind::Entity, "player", "player", 1.0, vec![]);
+        let mara = g.add_node(NodeKind::Entity, "Mara Voss", "Mara Voss", 1.0, vec![]);
+        let tavern = g.add_node(
+            NodeKind::Entity,
+            "Lantern Tavern",
+            "Lantern Tavern",
+            1.0,
+            vec![],
+        );
+
+        g.add_edge(player, mara, EdgeKind::Knows, 1.5);
+        g.add_edge(mara, tavern, EdgeKind::LocatedIn, 1.5);
+
+        let activated = g.spreading_activation(&[player], 2, 0.7, 10);
+        let tav_hit = activated
+            .iter()
+            .find(|a| a.node_id == tavern)
+            .expect("tavern should activate in 2 hops");
+        assert_eq!(tav_hit.hops, 2);
+        assert_eq!(tav_hit.path, vec![player, mara, tavern]);
+
+        let explained = g.explain_path(&tav_hit.path);
+        assert!(explained.contains("player"));
+        assert!(explained.contains("--knows-->"));
+        assert!(explained.contains("Mara Voss"));
+        assert!(explained.contains("--located_in-->"));
+        assert!(explained.contains("Lantern Tavern"));
+    }
+
+    #[test]
+    fn compact_v2_checksum_and_v1_fallback() {
+        let mut g = KnowledgeGraph::new();
+        let hero = g.add_node(NodeKind::Entity, "hero", "hero", 1.5, vec!["pc".into()]);
+        let blade = g.add_node(
+            NodeKind::Entity,
+            "iron blade",
+            "iron blade",
+            1.2,
+            vec!["gear".into()],
+        );
+        let note = g.add_node(
+            NodeKind::Fact,
+            "quest note",
+            "Meet the captain at dawn.",
+            1.8,
+            vec!["quest".into(), "pinned".into()],
+        );
+        g.add_edge(hero, blade, EdgeKind::Carries, 1.4);
+        g.add_edge(hero, note, EdgeKind::QuestFor, 1.6);
+
+        let path = unique_temp_path("compact/memory_v2.db");
+        g.save_to_file(&path).expect("save compact v2");
+        let saved = fs::read_to_string(&path).expect("read saved v2");
+        assert!(saved.starts_with("GRAPH_CHAT_MEMORY\t2\tCOMPACT\n"));
+        assert!(saved.contains("\nCHECKSUM\t"));
+
+        let loaded = KnowledgeGraph::load_from_file(&path).expect("load compact v2");
+        assert_eq!(loaded.stats().node_count, 3);
+        assert_eq!(loaded.stats().edge_count, 2);
+        let hero_node = loaded.get_node(hero).expect("hero node");
+        assert_eq!(hero_node.label, "hero");
+        assert_eq!(hero_node.content, "hero");
+
+        // Tampering should fail checksum verification.
+        let tampered = saved.replace("Meet the captain at dawn.", "Meet the captain at dusk.");
+        fs::write(&path, tampered).expect("write tampered");
+        let err = KnowledgeGraph::load_from_file(&path).expect_err("tampered checksum must fail");
+        assert!(err.to_string().to_lowercase().contains("checksum"));
+
+        // Backward-compatible v1 loading.
+        let v1_path = unique_temp_path("legacy/memory_v1.db");
+        let v1_data = "\
+GRAPH_CHAT_MEMORY\t1
+META\t3
+N\t1\tEntity\tLyra\tLyra\t1.500000\t2\t5\t1\tpc
+N\t2\tFact\tcamp\tCamp by the river.\t1.100000\t1\t8\t1\tuser-memory
+E\t1\t2\tMentions\t1.200000\t3
+";
+        fs::create_dir_all(v1_path.parent().unwrap()).expect("create legacy dir");
+        fs::write(&v1_path, v1_data).expect("write v1 graph");
+        let legacy = KnowledgeGraph::load_from_file(&v1_path).expect("load legacy v1");
+        assert_eq!(legacy.stats().node_count, 2);
+        assert_eq!(legacy.stats().edge_count, 1);
+        assert_eq!(legacy.get_node(1).unwrap().label, "Lyra");
+        assert_eq!(legacy.get_node(2).unwrap().content, "Camp by the river.");
+
+        for p in [&path, &v1_path] {
+            if let Some(dir) = p.parent().and_then(|d| d.parent()) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
 }
+

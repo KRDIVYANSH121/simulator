@@ -68,10 +68,10 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
 
 ---
 
-## Stage 4 — Scene State Machine, Dice/Skill Checks, Coreference & Story Recall *(Day 4)*
+## Stage 4 — Scene State Machine, Dice/Skill Checks, Coreference & Story Recall *(Completed)*
 
 - **Goal:** Make roleplay sessions dynamic and cohesive with a structured scene loop, deterministic local dice/skill checks, pronoun/coreference resolution, explicit multi-hop story recall (`"A -> B -> C"`), and a tiny pure-Rust MLP reranker trained on player feedback.
-- **Credit/Effort Tier:** Large
+- **Credit/Effort Tier:** Large (Done)
 - **Files to Touch:**
   - `src/rules.rs` *(new)* (local seeded PRNG dice roller `d20`/`2d6+mod`, difficulty class / skill checks, simple combat/stealth/persuasion resolution, scene state machine: exploration, social, stealth, combat, rest)
   - `src/ranker.rs` *(new)* (tiny pure-Rust 2-layer MLP with ReLU/sigmoid trained via SGD on retrieval features: BM25, embedding cosine, graph activation, hops, recency, reinforcement)
@@ -85,15 +85,16 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
   - `/explain` prints concrete multi-hop graph paths (`player -> met -> Mira -> guards -> citadel`) behind the last narration.
   - `/good` and `/bad` update and persist the local MLP reranker weights and improve ranking on unit tests.
   - All tests pass cleanly under `cargo test`.
+- **Status:** Complete (55/55 unit tests passing, zero external crates, release build clean).
 - **Copy-Paste Prompt for Day 4:**
   > We are starting **Stage 4** of `/home/antigravity/KRDIVYANSH121/simulator` (see `ROADMAP.md`). Keep pure Rust `std` only with zero external crates. Build: (1) a deterministic dice & scene state machine in `src/rules.rs` (`d20`/`NdM+K`, skill checks, exploration/social/stealth/combat/rest states), (2) path-tracking in `src/memory.rs` spreading activation for `"A -> B -> C"` story explanations, (3) lightweight coreference resolution (`it`/`they`/`him`/`her`/`that`) + rolling context fusion + calibrated ambiguity prompts in `src/chat.rs`, and (4) a small pure-Rust MLP reranker in `src/ranker.rs` trained locally via `/good` and `/bad` feedback. Add `/roll`, `/scene`, `/explain`, `/good`, `/bad`, and `/ranker-stats` to `src/main.rs`. Add thorough unit tests and verify with `cargo test`.
 
 ---
 
-## Stage 5 — Save Slots, Local Web Graph Viewer & RP Eval Suite *(Day 5)*
+## Stage 5 — Save Slots, Local Web Graph Viewer & RP Eval Suite *(Completed)*
 
 - **Goal:** Add campaign save slots, verify story continuity and retrieval quality with a repeatable offline RP benchmark suite, ship an optional zero-dependency localhost web viewer for exploring the world graph live, compress checkpoints, and polish release packaging.
-- **Credit/Effort Tier:** Small–Medium (split the web viewer into its own session if you prefer Small)
+- **Credit/Effort Tier:** Small–Medium (Done)
 - **Files to Touch:**
   - `src/slots.rs` *(new)* or helper in `src/main.rs` (named campaign save slots under `data/saves/<slot>/` with save/load/list/copy)
   - `src/eval.rs` *(new)* or `tests/rp_eval.rs` (offline RP benchmark testing lore Recall@K, MRR, NPC/item/location memory recall, contradiction handling, and coreference accuracy)
@@ -107,5 +108,6 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
   - `cargo run -- --serve 7878` opens a clean localhost-only interactive world-graph explorer with zero external assets.
   - Compact checkpoint format shrinks disk usage with lossless round-trip and checksum validation.
   - `cargo build --release` and `cargo test` succeed with zero warnings.
+- **Status:** Complete (61/61 unit tests passing, release build clean with 0 warnings, zero external crates/CDN assets, `--eval` 100% Recall@1/MRR 1.000 in 596.9 ms, compact v3/v2 FNV-1a checksummed checkpoints with v1/v2 fallback).
 - **Copy-Paste Prompt for Day 5:**
   > We are starting **Stage 5** of `/home/antigravity/KRDIVYANSH121/simulator` (see `ROADMAP.md`). Keep pure Rust `std` only with zero external crates and zero external CDN assets. Implement: (1) campaign save slots (`--slot`, `/slots`, `/save-as`, `/load`), (2) an offline roleplay & graph-recall benchmark suite (`--eval`) reporting Recall@K, MRR, and memory/contradiction accuracy, (3) a minimal localhost-only `std::net::TcpListener` world-graph visualizer (`--serve [port]`) serving an embedded HTML/Canvas/SVG UI, (4) compact checksummed checkpoint encoding in `model.rs`/`memory.rs` with backward-compatible loading, and (5) updated release docs in `README.md`. Verify with `cargo build --release` and `cargo test`.

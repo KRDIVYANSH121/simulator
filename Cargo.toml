@@ -3,5 +3,6 @@ name = "graph-chat-rs"
 version = "0.1.0"
 edition = "2021"
 description = "Offline-first Rust text-based roleplay simulator with a local pretrained lore model and spreading-activation graph memory"
+license-file = "LICENSE"
 
 [dependencies]

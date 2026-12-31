@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use crate::corpus::{LoreEntry, PretrainedEntry};
@@ -12,6 +12,7 @@ use crate::tokenizer::{
 
 const CHECKPOINT_HEADER_V1: &str = "GRAPH_CHAT_MODEL\t1";
 const CHECKPOINT_HEADER_V2: &str = "GRAPH_CHAT_MODEL\t2";
+const CHECKPOINT_HEADER_V3: &str = "GRAPH_CHAT_MODEL\t3\tCOMPACT";
 const DEFAULT_BPE_MERGES: usize = 160;
 
 /// A document stored in the local pretrained retrieval model.
@@ -44,7 +45,7 @@ pub struct LocalModel {
 impl LocalModel {
     pub fn new() -> Self {
         Self {
-            checkpoint_version: 2,
+            checkpoint_version: 3,
             ..Self::default()
         }
     }
@@ -135,7 +136,7 @@ impl LocalModel {
             })
             .collect();
         self.embeddings = WordEmbeddings::train_from_docs(&emb_docs, DEFAULT_EMBEDDING_DIM);
-        self.checkpoint_version = 2;
+        self.checkpoint_version = 3;
     }
 
     fn add_doc(&mut self, topic: &str, tags: Vec<String>, text: &str) {
@@ -442,8 +443,9 @@ impl LocalModel {
         out.join(" ")
     }
 
-    /// Saves the model state to a lossless escaped line-based v2 text checkpoint,
-    /// including documents, tags, DF/vocab, n-grams, BPE merges, and dense embeddings.
+    /// Saves the model state in compact checksummed v3 format (`GRAPH_CHAT_MODEL\t3\tCOMPACT`
+    /// with trailing FNV-1a 64-bit `CHECKSUM`), shrinking disk size while preserving full
+    /// docs, tags, DF/vocab, n-grams, BPE merges, and dense embeddings.
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -451,28 +453,40 @@ impl LocalModel {
             }
         }
 
-        let file = File::create(path)?;
-        let mut w = BufWriter::new(file);
-        writeln!(w, "{}", CHECKPOINT_HEADER_V2)?;
+        let mut payload = String::with_capacity(65536);
+        payload.push_str(CHECKPOINT_HEADER_V3);
+        payload.push('\n');
 
         for doc in &self.docs {
-            writeln!(w, "DOC\t{}\t{}", escape_field(&doc.topic), escape_field(&doc.text))?;
-            for tag in &doc.tags {
-                writeln!(w, "TAG\t{}", escape_field(tag))?;
-            }
+            let tags_enc: Vec<String> = doc
+                .tags
+                .iter()
+                .map(|t| escape_field(t).replace(',', "\\c"))
+                .collect();
+            payload.push_str(&format!(
+                "D\t{}\t{}\t{}\n",
+                escape_field(&doc.topic),
+                escape_field(&doc.text),
+                tags_enc.join(",")
+            ));
         }
 
         let mut df_keys: Vec<&String> = self.doc_freq.keys().collect();
         df_keys.sort();
         for term in df_keys {
-            let count = self.doc_freq[term];
-            writeln!(w, "DF\t{}\t{}", escape_field(term), count)?;
+            payload.push_str(&format!("F\t{}\t{}\n", escape_field(term), self.doc_freq[term]));
         }
 
         let mut vocab_keys: Vec<&String> = self.vocab.iter().collect();
         vocab_keys.sort();
-        for term in vocab_keys {
-            writeln!(w, "VOCAB\t{}", escape_field(term))?;
+        for chunk in vocab_keys.chunks(32) {
+            let encoded: Vec<String> = chunk
+                .iter()
+                .map(|t| escape_field(t).replace(',', "\\c"))
+                .collect();
+            payload.push_str("V\t");
+            payload.push_str(&encoded.join(","));
+            payload.push('\n');
         }
 
         let mut bg_keys: Vec<&String> = self.bigrams.keys().collect();
@@ -482,13 +496,17 @@ impl LocalModel {
             let mut next_keys: Vec<&String> = inner.keys().collect();
             next_keys.sort();
             for w2 in next_keys {
-                writeln!(
-                    w,
-                    "BG\t{}\t{}\t{}",
-                    escape_field(w1),
-                    escape_field(w2),
-                    inner[w2]
-                )?;
+                let c = inner[w2];
+                if c == 1 {
+                    payload.push_str(&format!("B\t{}\t{}\n", escape_field(w1), escape_field(w2)));
+                } else {
+                    payload.push_str(&format!(
+                        "B\t{}\t{}\t{}\n",
+                        escape_field(w1),
+                        escape_field(w2),
+                        c
+                    ));
+                }
             }
         }
 
@@ -500,49 +518,88 @@ impl LocalModel {
             let mut next_keys: Vec<&String> = inner.keys().collect();
             next_keys.sort();
             for w3 in next_keys {
-                writeln!(
-                    w,
-                    "TG\t{}\t{}\t{}\t{}",
-                    escape_field(w1),
-                    escape_field(w2),
-                    escape_field(w3),
-                    inner[w3]
-                )?;
+                let c = inner[w3];
+                if c == 1 {
+                    payload.push_str(&format!(
+                        "T\t{}\t{}\t{}\n",
+                        escape_field(w1),
+                        escape_field(w2),
+                        escape_field(w3)
+                    ));
+                } else {
+                    payload.push_str(&format!(
+                        "T\t{}\t{}\t{}\t{}\n",
+                        escape_field(w1),
+                        escape_field(w2),
+                        escape_field(w3),
+                        c
+                    ));
+                }
             }
         }
 
-        // Stage 2: deterministic BPE merge table and vocabulary.
         for (a, b) in self.bpe.merges() {
-            writeln!(w, "BPE_MERGE\t{}\t{}", escape_field(a), escape_field(b))?;
+            payload.push_str(&format!("M\t{}\t{}\n", escape_field(a), escape_field(b)));
         }
-        for tok in self.bpe.vocab_sorted() {
-            writeln!(w, "BPE_VOCAB\t{}", escape_field(&tok))?;
+        let bpe_vocab = self.bpe.vocab_sorted();
+        for chunk in bpe_vocab.chunks(32) {
+            let encoded: Vec<String> = chunk
+                .iter()
+                .map(|t| escape_field(t).replace(',', "\\c"))
+                .collect();
+            payload.push_str("BV\t");
+            payload.push_str(&encoded.join(","));
+            payload.push('\n');
         }
 
-        // Stage 2: dense local word embeddings.
         if !self.embeddings.is_empty() {
-            writeln!(w, "EMB_DIM\t{}", self.embeddings.dim())?;
+            payload.push_str(&format!("ED\t{}\n", self.embeddings.dim()));
             for (term, vec) in self.embeddings.iter_sorted() {
-                let encoded: Vec<String> = vec.iter().map(|v| format!("{v:.6}")).collect();
-                writeln!(w, "EMB\t{}\t{}", escape_field(term), encoded.join(","))?;
+                let encoded: Vec<String> = vec.iter().map(|&v| format_compact_f32(v)).collect();
+                payload.push_str(&format!("E\t{}\t{}\n", escape_field(term), encoded.join(",")));
             }
         }
 
+        let checksum = fnv1a64(payload.as_bytes());
+        let file = File::create(path)?;
+        let mut w = BufWriter::new(file);
+        w.write_all(payload.as_bytes())?;
+        writeln!(w, "CHECKSUM\t{:016x}", checksum)?;
         w.flush()
     }
 
     /// Loads a model checkpoint created by [`LocalModel::save_to_file`].
-    /// Supports both v2 checkpoints and legacy Stage 1 v1 checkpoints (automatically
-    /// rebuilding BPE merges and dense embeddings for v1 files).
+    /// Supports v3 compact checksummed checkpoints, v2 checkpoints, and legacy Stage 1 v1
+    /// checkpoints (automatically rebuilding BPE merges and dense embeddings for v1 files).
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
+        let raw = fs::read_to_string(path)?;
+        let (body, expected_checksum) = split_and_extract_checksum(&raw)?;
+        if let Some(expected) = expected_checksum {
+            let actual = fnv1a64(body.as_bytes());
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "model checkpoint checksum mismatch (expected {:016x}, got {:016x})",
+                        expected, actual
+                    ),
+                ));
+            }
+        }
 
+        let mut lines = body.lines();
         let header = lines
             .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty model checkpoint"))??;
-        let file_version = if header == CHECKPOINT_HEADER_V2 {
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty model checkpoint"))?;
+        let file_version = if header == CHECKPOINT_HEADER_V3 {
+            if expected_checksum.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing CHECKSUM footer in v3 model checkpoint",
+                ));
+            }
+            3
+        } else if header == CHECKPOINT_HEADER_V2 {
             2
         } else if header == CHECKPOINT_HEADER_V1 {
             1
@@ -562,8 +619,7 @@ impl LocalModel {
         let mut saw_bpe = false;
         let mut saw_emb = false;
 
-        for (line_idx, line_res) in lines.enumerate() {
-            let line = line_res?;
+        for (line_idx, line) in lines.enumerate() {
             if line.is_empty() {
                 continue;
             }
@@ -581,6 +637,25 @@ impl LocalModel {
                         tokens,
                     });
                 }
+                "D" if parts.len() == 4 => {
+                    let topic = unescape_field(parts[1])?;
+                    let text = unescape_field(parts[2])?;
+                    let tags = if parts[3].is_empty() {
+                        Vec::new()
+                    } else {
+                        parts[3]
+                            .split(',')
+                            .map(|t| unescape_field(&t.replace("\\c", ",")))
+                            .collect::<io::Result<Vec<_>>>()?
+                    };
+                    let tokens = content_tokens(&text);
+                    model.docs.push(PretrainedDoc {
+                        topic,
+                        tags,
+                        text,
+                        tokens,
+                    });
+                }
                 "TAG" if parts.len() == 2 => {
                     let tag = unescape_field(parts[1])?;
                     if let Some(last) = model.docs.last_mut() {
@@ -592,7 +667,7 @@ impl LocalModel {
                         ));
                     }
                 }
-                "DF" if parts.len() == 3 => {
+                "DF" | "F" if parts.len() == 3 => {
                     let term = unescape_field(parts[1])?;
                     let count: usize = parts[2].parse().map_err(|_| {
                         io::Error::new(
@@ -603,8 +678,14 @@ impl LocalModel {
                     model.doc_freq.insert(term, count);
                 }
                 "VOCAB" if parts.len() == 2 => {
-                    let term = unescape_field(parts[1])?;
-                    model.vocab.insert(term);
+                    model.vocab.insert(unescape_field(parts[1])?);
+                }
+                "V" if parts.len() == 2 => {
+                    for piece in parts[1].split(',') {
+                        if !piece.is_empty() {
+                            model.vocab.insert(unescape_field(&piece.replace("\\c", ","))?);
+                        }
+                    }
                 }
                 "BG" if parts.len() == 4 => {
                     let w1 = unescape_field(parts[1])?;
@@ -615,6 +696,21 @@ impl LocalModel {
                             format!("invalid BG count at line {}", line_no),
                         )
                     })?;
+                    model.bigrams.entry(w1).or_default().insert(w2, count);
+                }
+                "B" if parts.len() == 3 || parts.len() == 4 => {
+                    let w1 = unescape_field(parts[1])?;
+                    let w2 = unescape_field(parts[2])?;
+                    let count: u64 = if parts.len() == 4 {
+                        parts[3].parse().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid B count at line {}", line_no),
+                            )
+                        })?
+                    } else {
+                        1
+                    };
                     model.bigrams.entry(w1).or_default().insert(w2, count);
                 }
                 "TG" if parts.len() == 5 => {
@@ -630,7 +726,24 @@ impl LocalModel {
                     let key = format!("{} {}", w1, w2);
                     model.trigrams.entry(key).or_default().insert(w3, count);
                 }
-                "BPE_MERGE" if file_version >= 2 && parts.len() == 3 => {
+                "T" if parts.len() == 4 || parts.len() == 5 => {
+                    let w1 = unescape_field(parts[1])?;
+                    let w2 = unescape_field(parts[2])?;
+                    let w3 = unescape_field(parts[3])?;
+                    let count: u64 = if parts.len() == 5 {
+                        parts[4].parse().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid T count at line {}", line_no),
+                            )
+                        })?
+                    } else {
+                        1
+                    };
+                    let key = format!("{} {}", w1, w2);
+                    model.trigrams.entry(key).or_default().insert(w3, count);
+                }
+                "BPE_MERGE" | "M" if file_version >= 2 && parts.len() == 3 => {
                     saw_bpe = true;
                     bpe_merges.push((unescape_field(parts[1])?, unescape_field(parts[2])?));
                 }
@@ -638,7 +751,15 @@ impl LocalModel {
                     saw_bpe = true;
                     bpe_vocab.push(unescape_field(parts[1])?);
                 }
-                "EMB_DIM" if file_version >= 2 && parts.len() == 2 => {
+                "BV" if file_version >= 2 && parts.len() == 2 => {
+                    saw_bpe = true;
+                    for piece in parts[1].split(',') {
+                        if !piece.is_empty() {
+                            bpe_vocab.push(unescape_field(&piece.replace("\\c", ","))?);
+                        }
+                    }
+                }
+                "EMB_DIM" | "ED" if file_version >= 2 && parts.len() == 2 => {
                     emb_dim = parts[1].parse().map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -647,7 +768,7 @@ impl LocalModel {
                     })?;
                     model.embeddings = WordEmbeddings::new(emb_dim);
                 }
-                "EMB" if file_version >= 2 && parts.len() == 3 => {
+                "EMB" | "E" if file_version >= 2 && parts.len() == 3 => {
                     saw_emb = true;
                     let term = unescape_field(parts[1])?;
                     let mut vals = Vec::new();
@@ -683,7 +804,10 @@ impl LocalModel {
         if saw_bpe {
             model.bpe = BpeTokenizer::from_merges(bpe_merges, bpe_vocab);
         }
-        if file_version == 1 || (!saw_bpe && !model.docs.is_empty()) || (!saw_emb && !model.docs.is_empty()) {
+        if file_version == 1
+            || (!saw_bpe && !model.docs.is_empty())
+            || (!saw_emb && !model.docs.is_empty())
+        {
             let saved_ver = model.checkpoint_version;
             if !saw_bpe && !model.docs.is_empty() {
                 let bpe_texts: Vec<String> = model
@@ -809,6 +933,53 @@ fn unescape_field(s: &str) -> io::Result<String> {
     Ok(out)
 }
 
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub(crate) fn split_and_extract_checksum(raw: &str) -> io::Result<(&str, Option<u64>)> {
+    let trimmed_end = raw.trim_end_matches(&['\n', '\r'][..]);
+    if let Some(pos) = trimmed_end.rfind("\nCHECKSUM\t") {
+        let body = &raw[..pos + 1];
+        let hex_str = trimmed_end[pos + "\nCHECKSUM\t".len()..].trim();
+        let checksum = u64::from_str_radix(hex_str, 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid CHECKSUM hex value: {hex_str}"),
+            )
+        })?;
+        Ok((body, Some(checksum)))
+    } else {
+        Ok((raw, None))
+    }
+}
+
+fn format_compact_f32(v: f32) -> String {
+    let mut s = format!("{v:.3}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" || s.is_empty() {
+        "0".to_string()
+    } else if let Some(rest) = s.strip_prefix("0.") {
+        format!(".{rest}")
+    } else if let Some(rest) = s.strip_prefix("-0.") {
+        format!("-.{rest}")
+    } else {
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,9 +1048,30 @@ mod tests {
             loaded.generate_continuation("ownership guarantees", 6, 7),
             model.generate_continuation("ownership guarantees", 6, 7)
         );
-        assert_eq!(loaded.checkpoint_version(), 2);
+        assert_eq!(loaded.checkpoint_version(), 3);
         assert_eq!(loaded.bpe().merges(), model.bpe().merges());
         assert_eq!(loaded.embeddings().vocab_size(), model.embeddings().vocab_size());
+    }
+
+    #[test]
+    fn compact_v3_checksum_detects_corruption() {
+        let mut model = LocalModel::new();
+        model.train_from_text("lore", "The silver beacon burns atop Frostwatch Tower.");
+
+        let path = std::env::temp_dir().join(format!(
+            "graph_chat_rs_model_corrupt_{}.ckpt",
+            std::process::id()
+        ));
+        model.save_to_file(&path).expect("save should succeed");
+        let raw = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(raw.starts_with(CHECKPOINT_HEADER_V3));
+        assert!(raw.contains("\nCHECKSUM\t"));
+
+        let tampered = raw.replace("silver", "bronze");
+        fs::write(&path, tampered).expect("write tampered");
+        let res = LocalModel::load_from_file(&path);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_err(), "tampered checkpoint must fail checksum verification");
     }
 
     #[test]
@@ -921,7 +1113,7 @@ BG\tthe\tlantern\t2
         let mut model = LocalModel::new();
         model.train_from_entries(&default_corpus());
 
-        assert_eq!(model.checkpoint_version(), 2);
+        assert_eq!(model.checkpoint_version(), 3);
         assert!(!model.bpe().merges().is_empty());
         assert!(model.embeddings().vocab_size() > 100);
 

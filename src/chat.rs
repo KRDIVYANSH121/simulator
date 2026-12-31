@@ -6,7 +6,11 @@ use crate::character::CharacterSheet;
 use crate::corpus::{default_corpus, load_custom_corpus, load_lore_dir};
 use crate::memory::{EdgeKind, KnowledgeGraph, NodeKind};
 use crate::model::LocalModel;
+use crate::novel::NovelIndex;
+use crate::ranker::{MlpReranker, FEATURE_COUNT};
+use crate::rules::SceneEngine;
 use crate::tokenizer::{content_tokens, cosine_tf_similarity, jaccard_similarity, tokenize};
+use crate::webfetch::{self, WebMode, WebSnippet};
 
 const FALLBACK_MARKER: &str = "strong match in my offline";
 
@@ -21,12 +25,21 @@ pub struct ChatResponse {
 }
 
 /// Hybrid offline roleplay simulator and narrator combining a local BM25/TF-IDF +
-/// dense embedding + n-gram model with a persistent spreading-activation knowledge
-/// graph and player character sheet.
+/// dense embedding + n-gram model, a persistent spreading-activation knowledge
+/// graph, player character sheet, scene/dice rules engine, local MLP reranker,
+/// optional any-novel index, and optional web grounding.
 pub struct ChatbotEngine {
     pub model: LocalModel,
     pub graph: KnowledgeGraph,
     pub character: CharacterSheet,
+    pub rules: SceneEngine,
+    pub ranker: MlpReranker,
+    pub novel: Option<NovelIndex>,
+    pub web_mode: WebMode,
+    pub last_explanation: Vec<String>,
+    pub last_candidate_features: Option<[f64; FEATURE_COUNT]>,
+    recent_entities: Vec<(String, &'static str)>,
+    recent_context_tokens: Vec<String>,
     pub last_turn_id: Option<u64>,
     pub turn_counter: u64,
 }
@@ -41,6 +54,8 @@ struct RankedCandidate {
     from_model: bool,
     user_memory: bool,
     node_id: Option<u64>,
+    features: [f64; FEATURE_COUNT],
+    path: Vec<u64>,
 }
 
 impl ChatbotEngine {
@@ -49,6 +64,14 @@ impl ChatbotEngine {
             model,
             graph,
             character: CharacterSheet::new(),
+            rules: SceneEngine::default(),
+            ranker: MlpReranker::new(),
+            novel: None,
+            web_mode: WebMode::OnDemand,
+            last_explanation: Vec::new(),
+            last_candidate_features: None,
+            recent_entities: Vec::new(),
+            recent_context_tokens: Vec::new(),
             last_turn_id: None,
             turn_counter: 0,
         }
@@ -92,8 +115,187 @@ impl ChatbotEngine {
         }
     }
 
+    /// Loads persisted Stage 4 MLP reranker weights if present.
+    pub fn load_stage4(&mut self, ranker_path: &Path) {
+        if ranker_path.exists() {
+            if let Ok(ranker) = MlpReranker::load_from_file(ranker_path) {
+                self.ranker = ranker;
+            }
+        }
+    }
+
+    /// Saves persisted Stage 4 MLP reranker weights.
+    pub fn save_stage4(&self, ranker_path: &Path) -> io::Result<()> {
+        self.ranker.save_to_file(ranker_path)
+    }
+
+    /// Applies player `/good` (`positive = true`) or `/bad` (`positive = false`) feedback
+    /// to the local MLP reranker using the most recent turn's retrieval features.
+    pub fn submit_feedback(&mut self, positive: bool) -> Result<String, &'static str> {
+        let Some(features) = self.last_candidate_features else {
+            return Err("No recent Graph-RAG/retrieval response to rate yet. Chat first, then use /good or /bad.");
+        };
+        let loss = self.ranker.record_feedback(&features, positive);
+        let label = if positive { "positive (/good)" } else { "negative (/bad)" };
+        Ok(format!(
+            "Recorded {label} feedback (loss={loss:.4}). {}",
+            self.ranker.stats_summary()
+        ))
+    }
+
+    /// Formats the multi-hop graph paths and reasoning notes behind the last GM response.
+    pub fn format_last_explanation(&self) -> String {
+        if self.last_explanation.is_empty() {
+            return "No multi-hop graph explanation recorded for the last turn yet. Ask a lore or RP question first.".to_string();
+        }
+        let mut out = String::from("Last narration trace:\n");
+        for (i, line) in self.last_explanation.iter().enumerate() {
+            out.push_str(&format!("  {}. {line}\n", i + 1));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Resolves pronouns (`it`, `that`, `him`, `her`, `them`, `they`) against recently
+    /// mentioned entities so follow-up RP lines stay grounded.
+    pub fn resolve_coreferences(&self, input: &str) -> (String, Vec<(String, String)>) {
+        if self.recent_entities.is_empty() {
+            return (input.to_string(), Vec::new());
+        }
+
+        let pick = |wanted: &[&str]| -> Option<&str> {
+            self.recent_entities
+                .iter()
+                .rev()
+                .find(|(_, kind)| wanted.contains(kind))
+                .map(|(name, _)| name.as_str())
+        };
+
+        let mut replacements = Vec::new();
+        let mut out_words = Vec::new();
+
+        for raw_word in input.split_whitespace() {
+            let leading: String = raw_word
+                .chars()
+                .take_while(|c| !c.is_alphanumeric() && *c != '\'')
+                .collect();
+            let trailing: String = raw_word
+                .chars()
+                .rev()
+                .take_while(|c| !c.is_alphanumeric() && *c != '\'')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let start = leading.len();
+            let end = raw_word.len().saturating_sub(trailing.len());
+            if start >= end {
+                out_words.push(raw_word.to_string());
+                continue;
+            }
+            let core = &raw_word[start..end];
+            let low = core.to_ascii_lowercase();
+
+            let target_opt = match low.as_str() {
+                "her" | "she" => pick(&["person_f", "person"]),
+                "him" | "he" => pick(&["person_m", "person"]),
+                "them" | "they" => pick(&["person", "person_f", "person_m", "thing"]),
+                "it" | "that" => pick(&["thing", "place"]),
+                _ => None,
+            };
+
+            if let Some(target) = target_opt {
+                replacements.push((core.to_string(), target.to_string()));
+                out_words.push(format!("{leading}{target}{trailing}"));
+            } else {
+                out_words.push(raw_word.to_string());
+            }
+        }
+
+        (out_words.join(" "), replacements)
+    }
+
+    fn track_recent_entities(&mut self, text: &str) {
+        let lower = text.to_lowercase();
+        let mut record = |raw_name: &str, hint: &'static str| {
+            let clean = strip_leading_article(&trim_rp_value(raw_name)).to_string();
+            if clean.is_empty() || clean.split_whitespace().count() > 5 {
+                return;
+            }
+            let final_hint = if hint == "person" {
+                infer_person_hint(&clean)
+            } else {
+                hint
+            };
+            self.recent_entities
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(&clean));
+            self.recent_entities.push((clean, final_hint));
+            if self.recent_entities.len() > 8 {
+                self.recent_entities.remove(0);
+            }
+        };
+
+        for prefix in [
+            "i meet ",
+            "i met ",
+            "i talk to ",
+            "i speak with ",
+            "i speak to ",
+            "i greet ",
+            "i approach ",
+            "i trust ",
+            "i ally with ",
+            "i attack ",
+        ] {
+            if let Some(rest) = extract_after_prefix(text, &lower, &[prefix]) {
+                let name = rest
+                    .split(&['.', '!', ',', ';'][..])
+                    .next()
+                    .unwrap_or(rest)
+                    .split(" at ")
+                    .next()
+                    .unwrap_or(rest);
+                record(name, "person");
+            }
+        }
+        for prefix in ["i pick up ", "i take ", "i grab ", "i carry ", "i examine "] {
+            if let Some(rest) = extract_after_prefix(text, &lower, &[prefix]) {
+                let name = rest
+                    .split(&['.', '!', ',', ';'][..])
+                    .next()
+                    .unwrap_or(rest);
+                record(name, "thing");
+            }
+        }
+        for prefix in ["i enter ", "i go to ", "i travel to ", "i walk into "] {
+            if let Some(rest) = extract_after_prefix(text, &lower, &[prefix]) {
+                let name = rest
+                    .split(&['.', '!', ',', ';'][..])
+                    .next()
+                    .unwrap_or(rest);
+                record(name, "place");
+            }
+        }
+        // Also remember known NPC names mentioned directly.
+        for (name, hint) in [
+            ("Mara Voss", "person_f"),
+            ("Scholar Lyra", "person_f"),
+            ("Lyra", "person_f"),
+            ("Torin Ironhand", "person_m"),
+            ("Torin", "person_m"),
+            ("Captain Kaelen", "person_m"),
+            ("Kaelen", "person_m"),
+            ("Zev", "person_m"),
+            ("Bram", "person_m"),
+        ] {
+            if lower.contains(&name.to_lowercase()) {
+                record(name, hint);
+            }
+        }
+    }
+
     /// Processes a player turn (dialogue, RP action, `*emote*`, or lore query),
-    /// updates graph memory, and returns a grounded offline GM response.
+    /// resolves coreferences, runs skill checks for risky actions, updates graph
+    /// memory, and returns a grounded offline GM response.
     pub fn respond(&mut self, user_input: &str) -> ChatResponse {
         let trimmed = user_input.trim();
         if trimmed.is_empty() {
@@ -106,35 +308,87 @@ impl ChatbotEngine {
             };
         }
 
-        let conflicts_before = self.graph.contradictions().len();
-        let user_turn_id = self.graph.record_turn("user", trimmed, self.last_turn_id);
-        self.last_turn_id = Some(user_turn_id);
-        self.turn_counter += 1;
+        self.last_explanation.clear();
+        self.last_candidate_features = None;
 
         let is_emote = trimmed.starts_with('*') && trimmed.ends_with('*') && trimmed.len() > 2;
-        let effective = if is_emote {
+        let raw_effective = if is_emote {
             trimmed[1..trimmed.len() - 1].trim()
         } else {
             trimmed
         };
 
-        let lower = effective.to_lowercase();
+        // Resolve pronouns against recent entities BEFORE graph memory recording & retrieval.
+        let (resolved_effective, coref_notes) = self.resolve_coreferences(raw_effective);
+        for (pronoun, target) in &coref_notes {
+            self.last_explanation
+                .push(format!("coref: \"{pronoun}\" -> \"{target}\""));
+        }
+
+        let conflicts_before = self.graph.contradictions().len();
+        let user_turn_id = self
+            .graph
+            .record_turn("user", &resolved_effective, self.last_turn_id);
+        self.last_turn_id = Some(user_turn_id);
+        self.turn_counter += 1;
+
+        // Track entities and check for risky actions / scene shifts.
+        self.track_recent_entities(&resolved_effective);
+        let check_badge = if let Some(risky) = SceneEngine::detect_risky_action(&resolved_effective) {
+            let stat_val = match risky.stat {
+                "STR" => self.character.stats.strength,
+                "AGI" => self.character.stats.agility,
+                "INT" => self.character.stats.intellect,
+                "CHA" => self.character.stats.charisma,
+                _ => 10,
+            };
+            self.rules.set_scene(risky.next_scene);
+            let check = self
+                .rules
+                .skill_check(risky.label, risky.stat, stat_val, risky.dc);
+            self.last_explanation.push(format!(
+                "scene -> {} | {}",
+                risky.next_scene,
+                check.format_badge()
+            ));
+            Some(check)
+        } else {
+            if let Some(next_scene) = SceneEngine::detect_scene_shift(&resolved_effective) {
+                self.rules.set_scene(next_scene);
+            }
+            None
+        };
+
+        let lower = resolved_effective.to_lowercase();
         let cleaned = lower
             .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '\'')
             .trim();
 
         let mut derived_ids: Vec<u64> = Vec::new();
-        let mut response = if let Some(resp) =
-            self.handle_direct_intent(effective, cleaned, is_emote, user_turn_id, &mut derived_ids)
-        {
+        let mut response = if let Some(resp) = self.handle_direct_intent(
+            &resolved_effective,
+            cleaned,
+            is_emote,
+            user_turn_id,
+            &mut derived_ids,
+        ) {
             resp
         } else if let Some(topic) = extract_memory_recall_topic(&lower) {
             self.handle_memory_recall(&topic, user_turn_id, &mut derived_ids)
         } else if let Some(target) = extract_look_target(&lower) {
             self.handle_look_action(&target, user_turn_id, is_emote, &mut derived_ids)
         } else {
-            self.handle_graph_rag(effective, user_turn_id, is_emote, &mut derived_ids)
+            self.handle_graph_rag(&resolved_effective, user_turn_id, is_emote, &mut derived_ids)
         };
+
+        if let Some(check) = check_badge {
+            let outcome_line = if check.success {
+                "Your attempt succeeds cleanly."
+            } else {
+                "Your attempt falters, raising tension in the scene."
+            };
+            response.reply = format!("{}\n{} {}", check.format_badge(), outcome_line, response.reply);
+        }
 
         let all_conflicts = self.graph.contradictions();
         if all_conflicts.len() > conflicts_before {
@@ -145,6 +399,17 @@ impl ChatbotEngine {
                     latest.reason
                 ));
             }
+        }
+
+        // Update rolling context window (latest 10 content tokens).
+        for tok in content_tokens(&resolved_effective) {
+            if self.recent_context_tokens.last().map(String::as_str) != Some(tok.as_str()) {
+                self.recent_context_tokens.push(tok);
+            }
+        }
+        if self.recent_context_tokens.len() > 10 {
+            let drop_n = self.recent_context_tokens.len() - 10;
+            self.recent_context_tokens.drain(0..drop_n);
         }
 
         let assistant_turn_id = self
@@ -225,6 +490,168 @@ impl ChatbotEngine {
             }
         }
         Ok(entries.len())
+    }
+
+    /// Indexes a shared novel (replacing the active world graph & model with the novel's
+    /// chapters, characters, dialogue quotes, locations, and plot chunks) so any novel can
+    /// be roleplayed offline immediately.
+    pub fn import_novel_text(
+        &mut self,
+        title_hint: &str,
+        raw_text: &str,
+        starting_chapter: Option<usize>,
+        active_character: Option<&str>,
+    ) -> NovelIndex {
+        let mut index = NovelIndex::from_text(title_hint, raw_text);
+        if let Some(ch) = starting_chapter {
+            index.set_starting_chapter(ch);
+        }
+        if let Some(pov) = active_character {
+            if !pov.trim().is_empty() {
+                index.set_active_character(pov);
+            }
+        }
+
+        // Build a dedicated local model & world graph from the novel prose.
+        let mut model = LocalModel::new();
+        for (topic, chunk) in &index.lore_chunks {
+            model.train_from_text(topic, chunk);
+        }
+        let mut graph = KnowledgeGraph::new();
+        let novel_topic = graph.add_node(
+            NodeKind::Topic,
+            &index.title,
+            &format!("Novel: {}", index.title),
+            2.0,
+            vec!["novel".to_string(), "pinned".to_string()],
+        );
+
+        let mut char_ids: Vec<(String, u64)> = Vec::new();
+        for ch in &index.characters {
+            let desc = if let Some(q) = ch.quotes.first() {
+                format!("{} (character in {}; sample line: \"{}\")", ch.name, index.title, q)
+            } else {
+                format!("{} (character in {})", ch.name, index.title)
+            };
+            let cid = graph.add_node(
+                NodeKind::Entity,
+                &ch.name,
+                &desc,
+                (1.2 + (ch.mentions as f64).min(20.0) * 0.05).min(2.2),
+                vec!["npc".to_string(), "novel".to_string(), "pinned".to_string()],
+            );
+            graph.add_edge(cid, novel_topic, EdgeKind::PartOf, 1.2);
+            char_ids.push((ch.name.clone(), cid));
+        }
+
+        let mut loc_ids: Vec<(String, u64)> = Vec::new();
+        for loc in &index.locations {
+            let lid = graph.add_node(
+                NodeKind::Entity,
+                loc,
+                &format!("Location in {}: {}", index.title, loc),
+                1.4,
+                vec!["location".to_string(), "novel".to_string(), "pinned".to_string()],
+            );
+            graph.add_edge(lid, novel_topic, EdgeKind::PartOf, 1.1);
+            loc_ids.push((loc.clone(), lid));
+        }
+
+        for (topic, chunk) in &index.lore_chunks {
+            let fid = graph.record_fact(
+                chunk,
+                vec![topic.clone(), "novel".to_string(), "canon".to_string()],
+            );
+            graph.add_edge(fid, novel_topic, EdgeKind::PartOf, 1.0);
+            let low = chunk.to_lowercase();
+            for (cname, cid) in &char_ids {
+                if low.contains(&cname.to_lowercase()) {
+                    graph.add_edge(fid, *cid, EdgeKind::Mentions, 1.1);
+                }
+            }
+            for (lname, lid) in &loc_ids {
+                if low.contains(&lname.to_lowercase()) {
+                    graph.add_edge(fid, *lid, EdgeKind::Mentions, 1.0);
+                }
+            }
+        }
+
+        self.model = model;
+        self.graph = graph;
+        self.character = CharacterSheet::new();
+        if let Some(pov) = index.active_character.clone() {
+            self.character.set_name(&pov);
+            self.character.set_role("protagonist");
+        }
+        if let Some(loc) = index.locations.first() {
+            self.character.set_location(loc);
+        }
+        self.recent_entities.clear();
+        self.recent_context_tokens.clear();
+        self.last_explanation.clear();
+        self.last_candidate_features = None;
+        self.last_turn_id = None;
+        self.novel = Some(index.clone());
+        index
+    }
+
+    /// Loads a novel file (`.txt`/`.md`) and indexes it as the active roleplay world.
+    pub fn import_novel_file(
+        &mut self,
+        path: &Path,
+        starting_chapter: Option<usize>,
+        active_character: Option<&str>,
+    ) -> io::Result<NovelIndex> {
+        let text = std::fs::read_to_string(path)?;
+        let hint = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Shared Novel");
+        Ok(self.import_novel_text(hint, &text, starting_chapter, active_character))
+    }
+
+    /// Fetches canon info from the public web (Wikipedia search or direct URL) and caches
+    /// it into both `self.graph` and `self.model` so future turns remain offline.
+    pub fn web_lookup_and_cache(&mut self, query_or_url: &str) -> Result<WebSnippet, String> {
+        if self.web_mode == WebMode::Off {
+            return Err("web access is disabled (enable with --web or /web-mode on-demand)".to_string());
+        }
+        let snippet = webfetch::lookup(query_or_url)?;
+        let topic_id = self.graph.add_node(
+            NodeKind::Topic,
+            &snippet.title,
+            &format!("Web source ({}): {}", snippet.source_kind, snippet.url),
+            1.6,
+            vec!["web-cached".to_string(), snippet.source_kind.to_string()],
+        );
+        let fact_id = self.graph.record_fact(
+            &snippet.text,
+            vec![
+                "web-cached".to_string(),
+                snippet.source_kind.to_string(),
+                snippet.title.clone(),
+            ],
+        );
+        self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.3);
+        self.model.train_from_text(&snippet.title, &snippet.text);
+        Ok(snippet)
+    }
+
+    /// Persists `novel.meta` if a novel is currently loaded.
+    pub fn save_novel(&self, path: &Path) -> io::Result<()> {
+        if let Some(ref novel) = self.novel {
+            novel.save_to_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Loads `novel.meta` into `self.novel` if present and valid.
+    pub fn load_novel(&mut self, path: &Path) {
+        if path.is_file() {
+            if let Ok(index) = NovelIndex::load_from_file(path) {
+                self.novel = Some(index);
+            }
+        }
     }
 
     pub fn save_state(&self, model_path: &Path, graph_path: &Path) -> io::Result<()> {
@@ -1152,7 +1579,7 @@ impl ChatbotEngine {
     }
 
     fn handle_look_action(
-        &self,
+        &mut self,
         target: &str,
         current_turn_id: u64,
         is_emote: bool,
@@ -1258,7 +1685,7 @@ impl ChatbotEngine {
     }
 
     fn handle_graph_rag(
-        &self,
+        &mut self,
         query: &str,
         current_turn_id: u64,
         allow_flavor: bool,
@@ -1269,14 +1696,33 @@ impl ChatbotEngine {
             q_tokens = tokenize(query);
         }
 
-        // 1. Graph memory retrieval via spreading activation.
-        let raw_graph_hits = self.graph.retrieve_relevant(query, 2, 12);
+        // Rolling context fusion for short follow-up queries.
+        let fused_query = if q_tokens.len() <= 3 && !self.recent_context_tokens.is_empty() {
+            let tail: Vec<&str> = self
+                .recent_context_tokens
+                .iter()
+                .rev()
+                .filter(|t| !q_tokens.contains(*t))
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            if tail.is_empty() {
+                query.to_string()
+            } else {
+                format!("{query} {}", tail.join(" "))
+            }
+        } else {
+            query.to_string()
+        };
+
+        // 1. Graph memory retrieval via spreading activation WITH multi-hop path tracking.
+        let raw_graph_hits = self.graph.retrieve_relevant_with_paths(&fused_query, 2, 12);
         let mut graph_hits = 0usize;
         let mut candidates: Vec<RankedCandidate> = Vec::new();
         let mut related_concepts: Vec<String> = Vec::new();
         let mut best_graph_score = 0.0_f64;
 
-        for (score, node, hops) in raw_graph_hits {
+        for (score, node, hops, path) in raw_graph_hits {
             if node.id == current_turn_id {
                 continue;
             }
@@ -1291,6 +1737,11 @@ impl ChatbotEngine {
                     let n_tokens = content_tokens(&node.content);
                     let cov = token_coverage(&q_tokens, &n_tokens);
                     let cos = cosine_tf_similarity(&q_tokens, &n_tokens);
+                    let emb_cos = self
+                        .model
+                        .embeddings()
+                        .cosine_text(query, &node.content)
+                        .max(0.0);
                     let user_mem = node
                         .tags
                         .iter()
@@ -1298,6 +1749,16 @@ impl ChatbotEngine {
                     let user_boost = if user_mem { 0.45 } else { 0.0 };
                     let unified = score * 0.8 + cov * 1.4 + cos * 0.9 + user_boost;
                     best_graph_score = best_graph_score.max(score);
+                    let hop_close = 1.0 / (1.0 + hops as f64);
+                    let reinf_norm = (node.access_count as f64 / 5.0).clamp(0.0, 1.0);
+                    let features = [
+                        0.0,
+                        emb_cos.clamp(0.0, 1.0),
+                        (score / 2.5).clamp(0.0, 1.0),
+                        hop_close,
+                        if user_mem { 1.0 } else { 0.2 },
+                        reinf_norm,
+                    ];
                     candidates.push(RankedCandidate {
                         score: unified,
                         coverage: cov,
@@ -1312,6 +1773,8 @@ impl ChatbotEngine {
                         from_model: false,
                         user_memory: user_mem,
                         node_id: Some(node.id),
+                        features,
+                        path,
                     });
                 }
                 NodeKind::Concept | NodeKind::Topic | NodeKind::Entity => {
@@ -1330,14 +1793,20 @@ impl ChatbotEngine {
             }
         }
 
-        // 2. Local pretrained lore model retrieval.
-        let model_hits = self.model.score_query(query, 4);
+        // 2. Local pretrained lore model retrieval (BM25 + embeddings + BPE).
+        let model_hits = self.model.score_query(&fused_query, 4);
         let mut best_model_score = 0.0_f64;
 
         for (m_score, doc) in model_hits {
             best_model_score = best_model_score.max(m_score);
             let cov = token_coverage(&q_tokens, &doc.tokens);
             let cos = cosine_tf_similarity(&q_tokens, &doc.tokens);
+            let emb_cos = self
+                .model
+                .embeddings()
+                .cosine_text(query, &doc.text)
+                .max(0.0);
+            let bm25_norm = (m_score / 8.0).clamp(0.0, 1.0);
             let user_mem = doc.topic == "user-taught";
             let unified =
                 (m_score / 4.0) + cov * 1.3 + cos * 0.8 + if user_mem { 0.4 } else { 0.0 };
@@ -1350,6 +1819,9 @@ impl ChatbotEngine {
                 existing.from_model = true;
                 existing.score = existing.score.max(unified) + 0.35;
                 existing.coverage = existing.coverage.max(cov);
+                existing.features[0] = existing.features[0].max(bm25_norm);
+                existing.features[1] = existing.features[1].max(emb_cos);
+                existing.features[5] = 1.0; // dual-source graph+model agreement
                 let model_src = format!("model:{}", doc.topic);
                 if !existing.source.contains(&model_src) {
                     existing.source = format!("{}+{}", existing.source, model_src);
@@ -1365,8 +1837,28 @@ impl ChatbotEngine {
                     from_model: true,
                     user_memory: user_mem,
                     node_id: None,
+                    features: [
+                        bm25_norm,
+                        emb_cos.clamp(0.0, 1.0),
+                        0.0,
+                        0.0,
+                        if user_mem { 1.0 } else { 0.2 },
+                        0.2,
+                    ],
+                    path: Vec::new(),
                 });
             }
+        }
+
+        // Apply tiny local MLP reranker adjustment (blends gently, growing with feedback samples).
+        let ranker_weight = if self.ranker.examples_seen == 0 {
+            0.15
+        } else {
+            (0.20 + (self.ranker.examples_seen as f64 * 0.02)).min(0.65)
+        };
+        for cand in &mut candidates {
+            let mlp_score = self.ranker.predict(&cand.features);
+            cand.score += (mlp_score - 0.5) * ranker_weight;
         }
 
         candidates.sort_by(|a, b| {
@@ -1396,13 +1888,63 @@ impl ChatbotEngine {
             && (best_cov >= 0.25 || best_model_score >= 2.2 || best_graph_score >= 0.35);
 
         if !has_strong_evidence {
+            // Optional automatic web grounding when explicitly enabled (WebMode::Auto).
+            if self.web_mode == WebMode::Auto && !q_tokens.is_empty() {
+                if let Ok(snip) = self.web_lookup_and_cache(query) {
+                    let reply = if let Some(ref novel) = self.novel {
+                        novel.compose_reply(
+                            query,
+                            Some(&snip.text),
+                            self.rules.scene,
+                            &self.model,
+                            self.turn_counter.wrapping_mul(0x9e37).wrapping_add(7),
+                        )
+                    } else {
+                        format!("[Web: {}] {}\nSource: {}", snip.title, snip.text, snip.url)
+                    };
+                    self.last_explanation
+                        .push(format!("web-lookup -> cached \"{}\" ({})", snip.title, snip.source_kind));
+                    return ChatResponse {
+                        reply,
+                        sources: vec![format!("web:{}", snip.source_kind)],
+                        graph_hits: graph_hits + 1,
+                        confidence: 0.72,
+                        mode: "web-rag",
+                    };
+                }
+            }
+
+            // When a novel is loaded, creatively roleplay any situation locally without stalling.
+            if let Some(ref novel) = self.novel {
+                let reply = novel.compose_reply(
+                    query,
+                    None,
+                    self.rules.scene,
+                    &self.model,
+                    self.turn_counter.wrapping_mul(0xbf58_476d).wrapping_add(13),
+                );
+                self.last_explanation.push(format!(
+                    "novel-gen: \"{}\" ch.{} (mood: {}) + local n-gram continuation",
+                    novel.title,
+                    novel.starting_chapter,
+                    novel.current_chapter().map(|c| c.mood.as_str()).unwrap_or("atmospheric")
+                ));
+                return ChatResponse {
+                    reply,
+                    sources: vec![format!("novel:ch{}", novel.starting_chapter)],
+                    graph_hits,
+                    confidence: 0.62,
+                    mode: "novel-gen",
+                };
+            }
+
             let conf = if selected.is_empty() {
                 0.05
             } else {
                 (best_cov * 0.3 + (best_model_score / 15.0)).clamp(0.05, 0.19)
             };
             return ChatResponse {
-                reply: "I don't have a strong match in my offline world lore or graph memory for that. Expand this world with /teach <fact> or import a lore pack with /train <file>.".to_string(),
+                reply: "I don't have a strong match in my offline world lore or graph memory for that. Expand this world with /teach <fact>, share a novel with /novel <file>, or look up canon info with /web <query>.".to_string(),
                 sources: Vec::new(),
                 graph_hits,
                 confidence: conf,
@@ -1411,11 +1953,38 @@ impl ChatbotEngine {
         }
 
         let top = &selected[0];
-        let mut reply = top.text.clone();
+        self.last_candidate_features = Some(top.features);
+        for cand in selected.iter().take(3) {
+            if !cand.path.is_empty() {
+                let explained = self.graph.explain_path(&cand.path);
+                if !explained.is_empty() {
+                    self.last_explanation.push(format!(
+                        "{explained} [{}]",
+                        cand.source
+                    ));
+                }
+            } else {
+                self.last_explanation
+                    .push(format!("local-model [{}]: {}", cand.source, truncate_snippet(&cand.text, 56)));
+            }
+        }
+
         let mut sources = vec![top.source.clone()];
         if let Some(nid) = top.node_id {
             derived_ids.push(nid);
         }
+
+        let mut reply = if let Some(ref novel) = self.novel {
+            novel.compose_reply(
+                query,
+                Some(&top.text),
+                self.rules.scene,
+                &self.model,
+                self.turn_counter.wrapping_mul(0x94d0_49bb).wrapping_add(3),
+            )
+        } else {
+            top.text.clone()
+        };
 
         if let Some(second) = selected.get(1) {
             let relevant_enough = if second.user_memory {
@@ -1423,17 +1992,30 @@ impl ChatbotEngine {
             } else {
                 second.coverage >= 0.25
             };
-            if second.score >= top.score * 0.55 && relevant_enough {
+            if self.novel.is_none() && second.score >= top.score * 0.55 && relevant_enough {
                 reply.push_str(&format!(" Nearby detail: {}", second.text));
                 sources.push(second.source.clone());
                 if let Some(nid) = second.node_id {
                     derived_ids.push(nid);
                 }
             }
+
+            // Calibrated ambiguity prompt when two distinct top candidates tie closely on a short query.
+            if self.novel.is_none()
+                && q_tokens.len() <= 3
+                && top.coverage < 0.6
+                && second.score >= top.score * 0.90
+            {
+                let a_snip = truncate_snippet(&top.text, 44);
+                let b_snip = truncate_snippet(&second.text, 44);
+                reply.push_str(&format!(
+                    "\nClarify? Both threads match closely: (1) \"{a_snip}\" or (2) \"{b_snip}\"."
+                ));
+            }
         }
 
         // Optional local n-gram flavor echo on open RP emotes/scenes.
-        if allow_flavor {
+        if self.novel.is_none() && allow_flavor {
             if let Some(seed_word) = q_tokens.first() {
                 let raw_echo = self
                     .model
@@ -1455,7 +2037,9 @@ impl ChatbotEngine {
         let used_graph = selected.iter().take(2).any(|c| c.from_graph);
         let used_model = selected.iter().take(2).any(|c| c.from_model);
 
-        let mode = if used_graph && used_model {
+        let mode = if self.novel.is_some() {
+            "novel-rp"
+        } else if used_graph && used_model {
             "graph-rag"
         } else if used_graph {
             if top.user_memory {
@@ -1893,6 +2477,31 @@ fn trim_echo_dangling_words(echo: &str) -> String {
     words.join(" ")
 }
 
+fn infer_person_hint(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    for f in ["mara", "lyra", "lira", "aria", "mira", "sera", "elena", "clara", "queen", "lady"] {
+        if low.contains(f) {
+            return "person_f";
+        }
+    }
+    for m in ["torin", "kaelen", "kael", "zev", "bram", "alex", "captain", "lord", "king"] {
+        if low.contains(m) {
+            return "person_m";
+        }
+    }
+    "person"
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", cut.trim_end())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2120,5 +2729,63 @@ mod tests {
         let npcs = engine.respond("npcs");
         assert!(npcs.reply.to_lowercase().contains("mara voss"));
         assert!(npcs.reply.to_lowercase().contains("hostile"));
+    }
+
+    #[test]
+    fn coreference_resolution_and_explain_paths() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("I talk to Mara Voss");
+        let (resolved, notes) = engine.resolve_coreferences("I ask her about the tavern");
+        assert!(
+            resolved.contains("Mara Voss"),
+            "expected pronoun resolved to Mara Voss, got: {resolved}"
+        );
+        assert!(!notes.is_empty());
+
+        let follow = engine.respond("I ask her about the Lantern and Anchor Tavern");
+        assert!(
+            follow.reply.to_lowercase().contains("mara")
+                || follow.reply.to_lowercase().contains("tavern"),
+            "unexpected reply: {}",
+            follow.reply
+        );
+        let explanation = engine.format_last_explanation();
+        assert!(explanation.contains("coref:"));
+        assert!(explanation.contains("Mara Voss"));
+    }
+
+    #[test]
+    fn risky_action_runs_skill_check_and_transitions_scene() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("My name is Lira and I am a ranger");
+        let resp = engine.respond("I sneak past the guard toward the Iron Citadel");
+        assert_eq!(engine.rules.scene, crate::rules::SceneState::Stealth);
+        assert!(
+            resp.reply.contains("[Skill Check (stealth)"),
+            "expected skill check badge, got: {}",
+            resp.reply
+        );
+    }
+
+    #[test]
+    fn feedback_trains_reranker_and_persists() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("Tell me about Briarwood Forest");
+        assert!(engine.last_candidate_features.is_some());
+
+        let msg = engine.submit_feedback(true).expect("good feedback succeeds");
+        assert!(msg.contains("1 good"));
+        assert_eq!(engine.ranker.examples_seen, 1);
+
+        let path = std::env::temp_dir().join(format!(
+            "graph_chat_rs_chat_ranker_{}.model",
+            std::process::id()
+        ));
+        engine.save_stage4(&path).expect("save ranker");
+        let mut other = ChatbotEngine::from_builtin();
+        other.load_stage4(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(other.ranker.examples_seen, 1);
+        assert_eq!(other.ranker.positive_count, 1);
     }
 }
