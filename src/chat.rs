@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::character::CharacterSheet;
 use crate::corpus::{default_corpus, load_custom_corpus, load_lore_dir};
+use crate::distill::{self, DistillExample, TeacherMode};
 use crate::memory::{EdgeKind, KnowledgeGraph, NodeKind};
 use crate::model::LocalModel;
 use crate::novel::NovelIndex;
@@ -37,6 +38,13 @@ pub struct ChatbotEngine {
     pub ranker: MlpReranker,
     pub novel: Option<NovelIndex>,
     pub lm: Option<MiniGpt>,
+    pub teacher_mode: TeacherMode,
+    pub sarvam_model: String,
+    pub distill_jsonl_path: PathBuf,
+    pub distill_txt_path: PathBuf,
+    pub lm_path: PathBuf,
+    pub auto_distill_every: usize,
+    pub pending_distill_turns: usize,
     pub web_mode: WebMode,
     pub last_explanation: Vec<String>,
     pub last_candidate_features: Option<[f64; FEATURE_COUNT]>,
@@ -70,6 +78,13 @@ impl ChatbotEngine {
             ranker: MlpReranker::new(),
             novel: None,
             lm: None,
+            teacher_mode: TeacherMode::OnDemand,
+            sarvam_model: distill::default_sarvam_model(),
+            distill_jsonl_path: PathBuf::from(distill::DEFAULT_DISTILL_JSONL_PATH),
+            distill_txt_path: PathBuf::from(distill::DEFAULT_DISTILL_TXT_PATH),
+            lm_path: PathBuf::from("models/gm_mini_gpt.bin"),
+            auto_distill_every: 0,
+            pending_distill_turns: 0,
             web_mode: WebMode::OnDemand,
             last_explanation: Vec::new(),
             last_candidate_features: None,
@@ -314,6 +329,16 @@ impl ChatbotEngine {
         self.last_explanation.clear();
         self.last_candidate_features = None;
 
+        if self.teacher_mode == TeacherMode::Auto && distill::has_sarvam_key() {
+            match self.ask_sarvam_and_distill(trimmed) {
+                Ok(resp) => return resp,
+                Err(err) => {
+                    self.last_explanation
+                        .push(format!("sarvam-teacher unavailable (offline fallback): {err}"));
+                }
+            }
+        }
+
         let is_emote = trimmed.starts_with('*') && trimmed.ends_with('*') && trimmed.len() > 2;
         let raw_effective = if is_emote {
             trimmed[1..trimmed.len() - 1].trim()
@@ -426,6 +451,15 @@ impl ChatbotEngine {
             if node_id != user_turn_id && node_id != assistant_turn_id && seen.insert(node_id) {
                 self.graph
                     .add_edge(assistant_turn_id, node_id, EdgeKind::DerivedFrom, 1.0);
+            }
+        }
+
+        if self.teacher_mode == TeacherMode::Fallback
+            && distill::has_sarvam_key()
+            && (response.confidence < 0.35 || response.reply.contains(FALLBACK_MARKER))
+        {
+            if let Ok(teacher_resp) = self.ask_sarvam_and_distill(trimmed) {
+                return teacher_resp;
             }
         }
 
@@ -676,8 +710,9 @@ impl ChatbotEngine {
         Ok(())
     }
 
-    /// Combines built-in world lore formatted as `Player: ... / GM: ...` exchanges
-    /// with an external RP dialogue corpus so validation measures RP generation quality.
+    /// Combines built-in world lore formatted as `Player: ... / GM: ...` exchanges,
+    /// the extra RP corpus, and any accumulated Sarvam teacher distillation exchanges
+    /// so validation and fine-tuning absorb live responses for offline independence.
     pub fn build_lm_corpus(&self, extra_corpus: &str) -> String {
         let mut out = String::new();
         for entry in default_corpus() {
@@ -692,7 +727,159 @@ impl ChatbotEngine {
             out.push_str(extra);
             out.push_str("\n\n");
         }
+        let distilled = distill::load_distill_corpus(&self.distill_txt_path);
+        let dtrim = distilled.trim();
+        if !dtrim.is_empty() {
+            out.push_str(dtrim);
+            out.push_str("\n\n");
+        }
         out
+    }
+
+    /// Builds a compact system prompt grounding the Sarvam teacher model in the
+    /// active scene, character sheet, novel (if any), and top graph-memory facts.
+    pub fn build_teacher_system_prompt(&self, user_input: &str) -> String {
+        let mut sys = format!(
+            "You are the atmospheric Game Master for a text-based roleplay simulator. \
+Current scene: {}. Reply in 2 to 4 vivid, grounded sentences without meta-commentary, \
+bullet lists, or speaker prefixes. Stay consistent with the lore and player state below.\n",
+            self.rules.scene
+        );
+        if let Some(name) = self.character.name.as_deref() {
+            let role = self.character.role.as_deref().unwrap_or("traveler");
+            let loc = self.character.location.as_deref().unwrap_or("unknown");
+            sys.push_str(&format!("Player: {name} ({role}), location: {loc}.\n"));
+        }
+        if !self.character.inventory.is_empty() {
+            sys.push_str(&format!(
+                "Inventory: {}.\n",
+                self.character.inventory.join(", ")
+            ));
+        }
+        if let Some(ref novel) = self.novel {
+            sys.push_str(&format!(
+                "Active novel: \"{}\" (starting chapter {}).",
+                novel.title, novel.starting_chapter
+            ));
+            if let Some(ref pov) = novel.active_character {
+                sys.push_str(&format!(" POV character: {pov}."));
+            }
+            sys.push('\n');
+        }
+        let hits = self.graph.retrieve_relevant(user_input, 2, 4);
+        if !hits.is_empty() {
+            sys.push_str("Relevant world memory:\n");
+            for (_, node, _) in hits {
+                let preview: String = node.content.chars().take(180).collect();
+                sys.push_str(&format!("- {preview}\n"));
+            }
+        }
+        sys
+    }
+
+    /// Queries Sarvam AI as the teacher GM, records the exchange into the local
+    /// distillation dataset (`sarvam_distill.jsonl` + `sarvam_distill.txt`), teaches
+    /// the reply into graph memory + `LocalModel`, and optionally triggers automatic
+    /// `MiniGpt` fine-tuning every `auto_distill_every` turns.
+    pub fn ask_sarvam_and_distill(&mut self, user_input: &str) -> Result<ChatResponse, String> {
+        let prompt = user_input.trim();
+        if prompt.is_empty() {
+            return Err("prompt cannot be empty".to_string());
+        }
+        let system_prompt = self.build_teacher_system_prompt(prompt);
+        let reply = distill::call_sarvam(prompt, &system_prompt, &self.sarvam_model, 320, 0.72)?;
+
+        let context_summary = format!(
+            "scene={}; char={}; novel={}",
+            self.rules.scene,
+            self.character.name.as_deref().unwrap_or("unnamed"),
+            self.novel.as_ref().map(|n| n.title.as_str()).unwrap_or("builtin")
+        );
+        let ex = DistillExample {
+            timestamp_unix: distill::unix_timestamp_now(),
+            scene: self.rules.scene.to_string(),
+            model: self.sarvam_model.clone(),
+            prompt: prompt.to_string(),
+            reply: reply.clone(),
+            context_summary,
+        };
+        let recorded = distill::record_distill_example(
+            &self.distill_jsonl_path,
+            &self.distill_txt_path,
+            &ex,
+        )
+        .unwrap_or(false);
+
+        // Immediately teach the local offline Graph-RAG + LocalModel so future recall
+        // works even without an API key or internet access.
+        let user_turn_id = self.graph.record_turn("user", prompt, self.last_turn_id);
+        let assistant_turn_id = self
+            .graph
+            .record_turn("assistant", &reply, Some(user_turn_id));
+        self.last_turn_id = Some(assistant_turn_id);
+        self.turn_counter += 2;
+
+        let topic_id = self.graph.add_node(
+            NodeKind::Topic,
+            "sarvam-distilled",
+            "Roleplay lore and dialogue distilled from Sarvam AI teacher",
+            1.5,
+            vec!["distilled".to_string(), "sarvam".to_string()],
+        );
+        let fact_id = self.graph.record_fact(
+            &reply,
+            vec!["distilled".to_string(), self.rules.scene.to_string()],
+        );
+        self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.1);
+        self.graph
+            .add_edge(assistant_turn_id, fact_id, EdgeKind::DerivedFrom, 1.1);
+        self.model.train_from_text("sarvam-distilled", &reply);
+
+        let mut auto_note = String::new();
+        if recorded {
+            self.pending_distill_turns += 1;
+            self.last_explanation.push(format!(
+                "distilled -> {} & {} (+graph/model)",
+                self.distill_jsonl_path.display(),
+                self.distill_txt_path.display()
+            ));
+            if self.auto_distill_every > 0 && self.pending_distill_turns >= self.auto_distill_every
+            {
+                let extra = std::fs::read_to_string("training/rp_corpus.txt").unwrap_or_default();
+                let tcfg = TrainConfig {
+                    steps: 150,
+                    warmup_steps: 15,
+                    learning_rate: 1.5e-3,
+                    min_lr: 3e-4,
+                    log_every: 0,
+                    ..TrainConfig::default()
+                };
+                let (report, _) = self.finetune_lm(&extra, &tcfg);
+                let _ = self.save_lm(&self.lm_path);
+                self.pending_distill_turns = 0;
+                auto_note = format!(
+                    "auto-trained MiniGpt (150 steps, loss={:.3}, val={:.3})",
+                    report.final_loss, report.val_loss
+                );
+                self.last_explanation.push(auto_note.clone());
+            }
+        }
+
+        let mut sources = vec![format!("sarvam:{}", self.sarvam_model)];
+        if recorded {
+            sources.push("distill:saved".to_string());
+        }
+        if !auto_note.is_empty() {
+            sources.push("lm:auto-trained".to_string());
+        }
+
+        Ok(ChatResponse {
+            reply,
+            sources,
+            graph_hits: 1,
+            confidence: 0.92,
+            mode: "sarvam-distill",
+        })
     }
 
     /// Initializes a fresh `MiniGpt` Transformer from the combined RP corpus and trains it.

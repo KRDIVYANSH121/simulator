@@ -1,0 +1,9 @@
+Player: I step inside the rain-soaked Lantern and Anchor Tavern and look around for Mara Voss.
+GM: Rain dripped from your cloak onto the scarred oak floorboards, where the amber hearthlight cast long shadows across the room thick with the scent of spiced ale, wet pine, and cedar smoke. Travelers huddled over tankards near the map-lined walls, but your eyes sought the sharp-eyed keeper who moved between the bar and the ledger of missing caravans. There she stood, calm and watchful, her fingers resting on a stack of rent receipts while a faint rumor of northern trade routes passed between two merchants in the corner.
+
+Player: I approach Mara Voss quietly and ask what she knows about the missing caravan and the Cipher Key.
+GM: Mara Voss glances up from her ledger, her sharp eyes narrowing as she slides a folded scrap of parchment across the bar toward you with quiet deliberation. She murmurs that the missing caravan departed three nights past with a sealed cargo, and that the Cipher Key was among the items entrusted to its guard. A faint smile touches her lips as she adds that honest news of either rumor costs a warm room upstairs and a silver piece to the tavern’s ledger.
+
+Player: What if the Cipher Key is actually hidden inside the tavern's brass bell?
+GM: The brass bell above the tavern door hangs silent, its surface etched with faint sigils that match the Key’s markings in the dim lamplight. A hollow resonance rings out when you tap it, suggesting the metal conceals a deeper cavity where the Cipher might rest. Dust and old soot flake away to reveal a small, tarnished compartment latched beneath the clapper, just large enough to hold the Key.
+

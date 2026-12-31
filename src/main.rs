@@ -6,6 +6,7 @@ use std::process;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use graph_chat_rs::chat::{ChatResponse, ChatbotEngine};
+use graph_chat_rs::distill::{self, TeacherMode};
 use graph_chat_rs::rules::SceneState;
 use graph_chat_rs::transformer::{TrainConfig, TransformerConfig};
 use graph_chat_rs::webfetch::WebMode;
@@ -38,6 +39,11 @@ struct CliOptions {
     novel_file: Option<PathBuf>,
     web_auto: bool,
     ask_query: Option<String>,
+    sarvam_query: Option<String>,
+    teacher_mode: Option<TeacherMode>,
+    sarvam_model: Option<String>,
+    auto_train_every: Option<usize>,
+    show_distill_stats: bool,
     train_lm: bool,
     train_lm_file: Option<PathBuf>,
     lm_path: PathBuf,
@@ -370,6 +376,75 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 opts.lm_gen = Some(value.to_string());
             }
+            "--distill-stats" => {
+                opts.show_distill_stats = true;
+            }
+            "--teacher" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing mode for --teacher (off|on-demand|fallback|auto)".to_string())?;
+                opts.teacher_mode = Some(TeacherMode::parse(value).ok_or_else(|| {
+                    format!("invalid --teacher mode \"{value}\" (expected off|on-demand|fallback|auto)")
+                })?);
+                i += 1;
+            }
+            other if other.starts_with("--teacher=") => {
+                let value = &other["--teacher=".len()..];
+                opts.teacher_mode = Some(TeacherMode::parse(value).ok_or_else(|| {
+                    format!("invalid --teacher mode \"{value}\" (expected off|on-demand|fallback|auto)")
+                })?);
+            }
+            "--sarvam-model" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing model ID for --sarvam-model".to_string())?;
+                if value.trim().is_empty() {
+                    return Err("model ID for --sarvam-model cannot be empty".to_string());
+                }
+                opts.sarvam_model = Some(value.trim().to_string());
+                i += 1;
+            }
+            other if other.starts_with("--sarvam-model=") => {
+                let value = other["--sarvam-model=".len()..].trim();
+                if value.is_empty() {
+                    return Err("model ID for --sarvam-model cannot be empty".to_string());
+                }
+                opts.sarvam_model = Some(value.to_string());
+            }
+            "--sarvam" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing prompt text for --sarvam".to_string())?;
+                if value.trim().is_empty() {
+                    return Err("prompt text for --sarvam cannot be empty".to_string());
+                }
+                opts.sarvam_query = Some(value.clone());
+                i += 1;
+            }
+            other if other.starts_with("--sarvam=") => {
+                let value = &other["--sarvam=".len()..];
+                if value.trim().is_empty() {
+                    return Err("prompt text for --sarvam cannot be empty".to_string());
+                }
+                opts.sarvam_query = Some(value.to_string());
+            }
+            "--auto-train" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing integer for --auto-train".to_string())?;
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid integer \"{value}\" for --auto-train"))?;
+                opts.auto_train_every = Some(n);
+                i += 1;
+            }
+            other if other.starts_with("--auto-train=") => {
+                let value = &other["--auto-train=".len()..];
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid integer \"{value}\" for --auto-train"))?;
+                opts.auto_train_every = Some(n);
+            }
             unknown => {
                 return Err(format!("unknown argument: {unknown}"));
             }
@@ -421,6 +496,8 @@ fn run(opts: CliOptions) -> Result<(), String> {
         && opts.train_dir.is_none()
         && opts.novel_file.is_none()
         && opts.ask_query.is_none()
+        && opts.sarvam_query.is_none()
+        && !opts.show_distill_stats
         && !opts.train_lm
         && opts.lm_gen.is_none()
         && !opts.show_stats
@@ -442,6 +519,8 @@ fn run(opts: CliOptions) -> Result<(), String> {
         || opts.train_file.is_some()
         || opts.train_dir.is_some()
         || opts.ask_query.is_some()
+        || opts.sarvam_query.is_some()
+        || opts.show_distill_stats
         || opts.train_lm
         || opts.lm_gen.is_some()
         || opts.show_stats
@@ -468,12 +547,49 @@ fn run(opts: CliOptions) -> Result<(), String> {
         eng
     };
 
+    engine.lm_path = paths.lm_path.clone();
+    if let Some(tm) = opts.teacher_mode {
+        engine.teacher_mode = tm;
+    }
+    if let Some(ref model_id) = opts.sarvam_model {
+        engine.sarvam_model = model_id.clone();
+    }
+    if let Some(n) = opts.auto_train_every {
+        engine.auto_distill_every = n;
+    }
+
     if !opts.train_lm {
         let _ = engine.load_lm(&paths.lm_path);
     }
 
     if opts.web_auto {
         engine.web_mode = WebMode::Auto;
+    }
+
+    if let Some(ref prompt) = opts.sarvam_query {
+        let response = engine
+            .ask_sarvam_and_distill(prompt)
+            .map_err(|e| format!("Sarvam teacher error: {e}"))?;
+        print_response(&response);
+        save_engine(&engine, &paths)?;
+    }
+
+    if opts.show_distill_stats {
+        let ds = distill::distill_stats(&engine.distill_jsonl_path, &engine.distill_txt_path);
+        println!(
+            "{}",
+            ds.format_summary(&engine.distill_jsonl_path, &engine.distill_txt_path)
+        );
+        println!(
+            "Teacher mode: {} | Sarvam model: {} | Auto-train every: {}",
+            engine.teacher_mode.as_str(),
+            engine.sarvam_model,
+            if engine.auto_distill_every == 0 {
+                "manual (/train-lm)".to_string()
+            } else {
+                format!("{} new turns", engine.auto_distill_every)
+            }
+        );
     }
 
     if opts.train_lm {
@@ -855,6 +971,11 @@ fn handle_command(
                     loaded.load_novel(&n);
                     loaded.web_mode = engine.web_mode;
                     loaded.lm = engine.lm.take();
+                    loaded.lm_path = engine.lm_path.clone();
+                    loaded.teacher_mode = engine.teacher_mode;
+                    loaded.sarvam_model = engine.sarvam_model.clone();
+                    loaded.auto_distill_every = engine.auto_distill_every;
+                    loaded.pending_distill_turns = engine.pending_distill_turns;
                     *engine = loaded;
                     paths.switch_to_slot(clean.clone(), dir);
                     let st = engine.graph.stats();
@@ -1168,6 +1289,73 @@ fn handle_command(
                 );
             }
         }
+        "/teacher" => {
+            if rest.is_empty() {
+                println!(
+                    "Usage: /teacher <prompt> (mode: {}, model: {}, SARVAM_API_KEY: {})",
+                    engine.teacher_mode.as_str(),
+                    engine.sarvam_model,
+                    if distill::has_sarvam_key() { "configured" } else { "not set" }
+                );
+                return Ok(false);
+            }
+            match engine.ask_sarvam_and_distill(rest) {
+                Ok(resp) => {
+                    save_engine(engine, paths)?;
+                    print_response(&resp);
+                }
+                Err(e) => println!("Sarvam teacher error: {e}"),
+            }
+        }
+        "/teacher-mode" => {
+            if rest.is_empty() {
+                println!(
+                    "Teacher mode: {} (options: off | on-demand | fallback | auto) | model: {} | key: {}",
+                    engine.teacher_mode.as_str(),
+                    engine.sarvam_model,
+                    if distill::has_sarvam_key() { "configured" } else { "not set" }
+                );
+            } else if let Some(m) = TeacherMode::parse(rest) {
+                engine.teacher_mode = m;
+                println!("Teacher mode set to: {}", m.as_str());
+            } else {
+                println!("Usage: /teacher-mode [off|on-demand|fallback|auto]");
+            }
+        }
+        "/distill-stats" => {
+            let ds = distill::distill_stats(&engine.distill_jsonl_path, &engine.distill_txt_path);
+            println!(
+                "{}",
+                ds.format_summary(&engine.distill_jsonl_path, &engine.distill_txt_path)
+            );
+            println!(
+                "Teacher mode: {} | Pending auto-train turns: {} / {}",
+                engine.teacher_mode.as_str(),
+                engine.pending_distill_turns,
+                if engine.auto_distill_every == 0 {
+                    "manual".to_string()
+                } else {
+                    engine.auto_distill_every.to_string()
+                }
+            );
+        }
+        "/auto-train" => {
+            if rest.is_empty() {
+                println!(
+                    "Auto-train cadence: {} (0 = manual /train-lm)",
+                    engine.auto_distill_every
+                );
+            } else if let Ok(n) = rest.parse::<usize>() {
+                engine.auto_distill_every = n;
+                if n == 0 {
+                    println!("Auto-train disabled (run /train-lm [steps] manually).");
+                } else {
+                    println!("Auto-train enabled: MiniGpt will fine-tune every {n} new Sarvam exchanges.");
+                }
+            } else {
+                println!("Usage: /auto-train <non-negative-turns> (0 = manual)");
+            }
+        }
         "/train-lm" => {
             let steps = if rest.is_empty() {
                 400usize
@@ -1297,10 +1485,25 @@ fn print_stats(engine: &ChatbotEngine, paths: &CampaignPaths) {
         engine.character.inventory.len()
     );
     println!(
-        "Scene: {} | Web: {} | {}",
+        "Scene: {} | Web: {} | Teacher: {} ({}, key={}) | {}",
         engine.rules.scene,
         engine.web_mode.as_str(),
+        engine.teacher_mode.as_str(),
+        engine.sarvam_model,
+        if distill::has_sarvam_key() { "set" } else { "unset" },
         engine.ranker.stats_summary()
+    );
+    let ds = distill::distill_stats(&engine.distill_jsonl_path, &engine.distill_txt_path);
+    println!(
+        "Distill: {} examples ({} unique prompts, {} B corpus, auto-train every {})",
+        ds.example_count,
+        ds.unique_prompts,
+        ds.txt_bytes,
+        if engine.auto_distill_every == 0 {
+            "manual".to_string()
+        } else {
+            format!("{} turns", engine.auto_distill_every)
+        }
     );
     println!(
         "Files: model={} ({} B), graph={} ({} B), character={} ({} B), ranker={} ({} B), novel={} ({} B), lm={} ({} B)",
@@ -1346,7 +1549,7 @@ fn make_seed(text: &str, counter: u64) -> u64 {
 fn print_cli_help() {
     println!(
         "\
-graph-chat-rs — Offline-first Rust roleplay simulator with graph memory, MiniGpt LM & optional web grounding
+graph-chat-rs — Offline-first Rust roleplay simulator with graph memory, MiniGpt LM & Sarvam distillation
 
 USAGE:
   graph-chat-rs [OPTIONS]
@@ -1356,9 +1559,14 @@ OPTIONS:
   --slot <name>       Use an isolated campaign save slot under <data-dir>/saves/<name>
   --novel <file>      Import any .txt/.md novel as a roleplay world (auto-creates a save slot)
   --web               Enable automatic web lookup (Wikipedia / public URLs) on low confidence
+  --teacher <mode>    Sarvam teacher mode: off | on-demand | fallback | auto (default: on-demand)
+  --sarvam-model <id> Sarvam v2 model ID (default: sarvam-105b-conversations)
+  --sarvam \"<p>\"      Send one prompt to Sarvam AI, save to distill dataset + graph + local model
+  --auto-train <n>    Auto fine-tune MiniGpt every n new Sarvam exchanges (0 = manual)
+  --distill-stats     Show accumulated Sarvam distillation dataset stats and exit
   --train <file>      Ingest a local lore file into model + world graph and save
   --train-dir <dir>   Recursively ingest a Markdown/text lore pack directory and save
-  --train-lm [file]   Train a from-scratch pure-Rust MiniGpt Transformer (default: training/rp_corpus.txt + lore)
+  --train-lm [file]   Train a from-scratch pure-Rust MiniGpt Transformer (includes Sarvam distill data!)
   --lm-steps <n>      Number of AdamW training steps for --train-lm (default: {DEFAULT_LM_STEPS})
   --lm-path <file>    Path to save/load MiniGpt checkpoint (default: {DEFAULT_LM_PATH})
   --lm-gen \"<p>\"      Generate a GM reply from the trained MiniGpt Transformer checkpoint
@@ -1368,11 +1576,11 @@ OPTIONS:
   --eval              Run the offline roleplay & graph-recall benchmark suite and exit
   --serve [port]      Serve the localhost-only Roleplay Studio UI & graph viewer (default: 7878)
   --compact           Re-save checkpoints in compact checksummed format and print size delta
-  --stats             Print local lore model, MiniGpt LM, world graph, character, scene, web, and ranker stats
+  --stats             Print local lore model, MiniGpt LM, distill, graph, character, scene, web, and ranker stats
   --reset             Clear saved campaign state and re-initialize from built-in lore
   -h, --help          Show this help message and exit
 
-If no one-shot flag (--reset, --train, --train-dir, --train-lm, --lm-gen, --ask, --eval, --serve, --compact, --stats)
+If no one-shot flag (--reset, --train, --train-dir, --train-lm, --lm-gen, --sarvam, --distill-stats, --ask, --eval, --serve, --compact, --stats)
 is given, starts an interactive roleplay REPL. Type /help inside the REPL for commands."
     );
 }
@@ -1382,12 +1590,16 @@ fn print_repl_help() {
         "\
 Interactive roleplay & memory commands:
   /help             Show this command list
-  /stats            Show local lore model, MiniGpt LM, world graph, character, scene, web, and ranker stats
+  /stats            Show local lore model, MiniGpt LM, distill, graph, character, scene, web, and ranker stats
   /novel [file]     Import any .txt/.md novel (auto-creates slot) or show active novel summary
   /novel-char <n>   Switch active POV character in the loaded novel
   /chapter [n]      List chapters or jump to starting chapter n
   /web <q|url>      Look up canon info on Wikipedia or fetch a public URL and cache in graph
   /web-mode [m]     Show or set web mode (off | on-demand | auto)
+  /teacher <prompt> Query Sarvam AI teacher (requires SARVAM_API_KEY) and distill reply locally
+  /teacher-mode [m] Show or set teacher mode (off | on-demand | fallback | auto)
+  /distill-stats    Show collected Sarvam teacher examples, bytes, models, and auto-train status
+  /auto-train <n>   Auto fine-tune MiniGpt every n new Sarvam exchanges (0 = manual)
   /sheet            Display your persistent character sheet (stats, traits, gear, location)
   /inventory        Display items currently in your pack (/inv alias supported)
   /quests           List active quests and rumors from the world graph
@@ -1413,7 +1625,7 @@ Interactive roleplay & memory commands:
   /continue <seed>  Generate lore/story continuation from the local n-gram model
   /lm <prompt>      Generate a GM reply from the trained MiniGpt Transformer
   /lm-stats         Show MiniGpt Transformer architecture, loss, perplexity, and checkpoint path
-  /train-lm [steps] Fine-tune MiniGpt locally on RP corpus + active novel (default: 400 steps)
+  /train-lm [steps] Fine-tune MiniGpt locally on RP corpus + Sarvam distill data + active novel
   /decay            Apply gentle memory weight decay (factor={DEFAULT_DECAY_FACTOR:.2})
   /save             Persist model, graph, character sheet, ranker, and novel index to active target
   /reset            Reset active campaign state to the built-in pretrained lore corpus

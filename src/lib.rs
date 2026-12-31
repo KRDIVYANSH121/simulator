@@ -1,6 +1,7 @@
 pub mod character;
 pub mod chat;
 pub mod corpus;
+pub mod distill;
 pub mod embeddings;
 pub mod eval;
 pub mod memory;
