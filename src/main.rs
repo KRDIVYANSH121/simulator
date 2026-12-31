@@ -10,6 +10,7 @@ use graph_chat_rs::chat::{ChatResponse, ChatbotEngine};
 const DEFAULT_DATA_DIR: &str = "./data";
 const MODEL_FILENAME: &str = "model.ckpt";
 const GRAPH_FILENAME: &str = "graph.db";
+const CHARACTER_FILENAME: &str = "character.sheet";
 const DEFAULT_GRAPH_LIMIT: usize = 12;
 const DEFAULT_SEARCH_HOPS: usize = 2;
 const DEFAULT_SEARCH_TOP_K: usize = 10;
@@ -21,6 +22,7 @@ const DEFAULT_MIN_WEIGHT: f64 = 0.1;
 struct CliOptions {
     data_dir: PathBuf,
     train_file: Option<PathBuf>,
+    train_dir: Option<PathBuf>,
     ask_query: Option<String>,
     show_stats: bool,
     reset: bool,
@@ -88,6 +90,16 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 opts.train_file = Some(PathBuf::from(value));
                 i += 1;
             }
+            "--train-dir" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing directory path for --train-dir".to_string())?;
+                if value.is_empty() {
+                    return Err("directory path for --train-dir cannot be empty".to_string());
+                }
+                opts.train_dir = Some(PathBuf::from(value));
+                i += 1;
+            }
             "--ask" => {
                 let value = args
                     .get(i + 1)
@@ -112,6 +124,13 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 opts.train_file = Some(PathBuf::from(value));
             }
+            other if other.starts_with("--train-dir=") => {
+                let value = &other["--train-dir=".len()..];
+                if value.is_empty() {
+                    return Err("directory path for --train-dir cannot be empty".to_string());
+                }
+                opts.train_dir = Some(PathBuf::from(value));
+            }
             other if other.starts_with("--ask=") => {
                 let value = &other["--ask=".len()..];
                 if value.trim().is_empty() {
@@ -132,16 +151,18 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
 fn run(opts: CliOptions) -> Result<(), String> {
     let model_path = opts.data_dir.join(MODEL_FILENAME);
     let graph_path = opts.data_dir.join(GRAPH_FILENAME);
+    let char_path = opts.data_dir.join(CHARACTER_FILENAME);
 
     let one_shot = opts.reset
         || opts.train_file.is_some()
+        || opts.train_dir.is_some()
         || opts.ask_query.is_some()
         || opts.show_stats;
 
     let mut engine = if opts.reset {
-        reset_state(&model_path, &graph_path)?
+        reset_state(&model_path, &graph_path, &char_path)?
     } else {
-        ChatbotEngine::load_or_init(&model_path, &graph_path)
+        ChatbotEngine::load_or_init_all(&model_path, &graph_path, &char_path)
     };
 
     if opts.reset {
@@ -155,35 +176,51 @@ fn run(opts: CliOptions) -> Result<(), String> {
         let count = engine
             .ingest_file(train_path)
             .map_err(|e| format!("failed to train from {}: {e}", train_path.display()))?;
-        save_engine(&engine, &model_path, &graph_path)?;
+        save_engine(&engine, &model_path, &graph_path, &char_path)?;
         println!(
             "Ingested {count} entries from {} and saved checkpoint.",
             train_path.display()
         );
     }
 
+    if let Some(train_dir) = opts.train_dir.as_deref() {
+        let count = engine
+            .ingest_dir(train_dir)
+            .map_err(|e| format!("failed to train lore pack {}: {e}", train_dir.display()))?;
+        save_engine(&engine, &model_path, &graph_path, &char_path)?;
+        println!(
+            "Ingested {count} lore entries from {} (rebuilt BPE & embeddings) and saved checkpoint.",
+            train_dir.display()
+        );
+    }
+
     if let Some(question) = opts.ask_query.as_deref() {
         let response = engine.respond(question);
         print_response(&response);
-        save_engine(&engine, &model_path, &graph_path)?;
+        save_engine(&engine, &model_path, &graph_path, &char_path)?;
     }
 
     if opts.show_stats {
-        print_stats(&engine, &model_path, &graph_path);
+        print_stats(&engine, &model_path, &graph_path, &char_path);
     }
 
     if one_shot {
         return Ok(());
     }
 
-    run_repl(&mut engine, &model_path, &graph_path)
+    run_repl(&mut engine, &model_path, &graph_path, &char_path)
 }
 
-fn reset_state(model_path: &Path, graph_path: &Path) -> Result<ChatbotEngine, String> {
+fn reset_state(
+    model_path: &Path,
+    graph_path: &Path,
+    char_path: &Path,
+) -> Result<ChatbotEngine, String> {
     remove_if_exists(model_path)?;
     remove_if_exists(graph_path)?;
+    remove_if_exists(char_path)?;
     let engine = ChatbotEngine::from_builtin();
-    save_engine(&engine, model_path, graph_path)?;
+    save_engine(&engine, model_path, graph_path, char_path)?;
     Ok(engine)
 }
 
@@ -195,19 +232,30 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-fn save_engine(engine: &ChatbotEngine, model_path: &Path, graph_path: &Path) -> Result<(), String> {
-    engine.save_state(model_path, graph_path).map_err(|e| {
+fn save_engine(
+    engine: &ChatbotEngine,
+    model_path: &Path,
+    graph_path: &Path,
+    char_path: &Path,
+) -> Result<(), String> {
+    engine.save_all(model_path, graph_path, char_path).map_err(|e| {
         format!(
-            "failed to save state ({}, {}): {e}",
+            "failed to save state ({}, {}, {}): {e}",
             model_path.display(),
-            graph_path.display()
+            graph_path.display(),
+            char_path.display()
         )
     })
 }
 
-fn run_repl(engine: &mut ChatbotEngine, model_path: &Path, graph_path: &Path) -> Result<(), String> {
+fn run_repl(
+    engine: &mut ChatbotEngine,
+    model_path: &Path,
+    graph_path: &Path,
+    char_path: &Path,
+) -> Result<(), String> {
     let stats = engine.graph.stats();
-    println!("graph-chat-rs — Offline Text-Based Roleplay Simulator (pure Rust std + graph memory)");
+    println!("graph-chat-rs — Offline Text-Based Roleplay Simulator (Stage 2: BPE + embeddings + graph memory)");
     println!(
         "Loaded: {} | World Graph: {} nodes, {} edges, {} facts, {} turns",
         engine.model.summary(),
@@ -216,7 +264,10 @@ fn run_repl(engine: &mut ChatbotEngine, model_path: &Path, graph_path: &Path) ->
         stats.fact_count,
         stats.turn_count
     );
-    println!("Save dir: {} (type /help for commands, /quit to save and exit)", model_path.parent().unwrap_or_else(|| Path::new(".")).display());
+    println!(
+        "Save dir: {} (type /help for commands, /quit to save and exit)",
+        model_path.parent().unwrap_or_else(|| Path::new(".")).display()
+    );
     println!();
 
     let stdin = io::stdin();
@@ -234,8 +285,11 @@ fn run_repl(engine: &mut ChatbotEngine, model_path: &Path, graph_path: &Path) ->
             .map_err(|e| format!("failed to read stdin: {e}"))?;
         if bytes == 0 {
             println!();
-            save_engine(engine, model_path, graph_path)?;
-            println!("EOF reached. State saved to {}.", model_path.parent().unwrap_or_else(|| Path::new(".")).display());
+            save_engine(engine, model_path, graph_path, char_path)?;
+            println!(
+                "EOF reached. State saved to {}.",
+                model_path.parent().unwrap_or_else(|| Path::new(".")).display()
+            );
             break;
         }
 
@@ -245,7 +299,8 @@ fn run_repl(engine: &mut ChatbotEngine, model_path: &Path, graph_path: &Path) ->
         }
 
         if input.starts_with('/') {
-            let should_exit = handle_command(engine, model_path, graph_path, input, &mut step_counter)?;
+            let should_exit =
+                handle_command(engine, model_path, graph_path, char_path, input, &mut step_counter)?;
             if should_exit {
                 break;
             }
@@ -263,6 +318,7 @@ fn handle_command(
     engine: &mut ChatbotEngine,
     model_path: &Path,
     graph_path: &Path,
+    char_path: &Path,
     input: &str,
     step_counter: &mut u64,
 ) -> Result<bool, String> {
@@ -276,7 +332,13 @@ fn handle_command(
             print_repl_help();
         }
         "/stats" => {
-            print_stats(engine, model_path, graph_path);
+            print_stats(engine, model_path, graph_path, char_path);
+        }
+        "/sheet" => {
+            println!("{}", engine.character.format_sheet());
+        }
+        "/inventory" | "/inv" => {
+            println!("{}", engine.character.format_inventory());
         }
         "/graph" => {
             let limit = if rest.is_empty() {
@@ -344,6 +406,24 @@ fn handle_command(
                 }
             }
         }
+        "/train-dir" => {
+            if rest.is_empty() {
+                println!("Usage: /train-dir <path>");
+                return Ok(false);
+            }
+            let path = Path::new(rest);
+            match engine.ingest_dir(path) {
+                Ok(count) => {
+                    println!(
+                        "Ingested {count} lore entries from {} (rebuilt BPE & embeddings).",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    println!("Failed to train lore pack {}: {e}", path.display());
+                }
+            }
+        }
         "/continue" => {
             if rest.is_empty() {
                 println!("Usage: /continue <seed>");
@@ -368,19 +448,20 @@ fn handle_command(
             );
         }
         "/save" => {
-            save_engine(engine, model_path, graph_path)?;
+            save_engine(engine, model_path, graph_path, char_path)?;
             println!(
-                "Saved model to {} and graph to {}.",
+                "Saved model to {}, graph to {}, and character sheet to {}.",
                 model_path.display(),
-                graph_path.display()
+                graph_path.display(),
+                char_path.display()
             );
         }
         "/reset" => {
-            *engine = reset_state(model_path, graph_path)?;
+            *engine = reset_state(model_path, graph_path, char_path)?;
             println!("Reset state to built-in pretrained corpus and saved clean checkpoint.");
         }
         "/quit" | "/exit" => {
-            save_engine(engine, model_path, graph_path)?;
+            save_engine(engine, model_path, graph_path, char_path)?;
             println!("State saved. Goodbye.");
             return Ok(true);
         }
@@ -405,7 +486,7 @@ fn print_response(resp: &ChatResponse) {
     );
 }
 
-fn print_stats(engine: &ChatbotEngine, model_path: &Path, graph_path: &Path) {
+fn print_stats(engine: &ChatbotEngine, model_path: &Path, graph_path: &Path, char_path: &Path) {
     let stats = engine.graph.stats();
     println!("=== graph-chat-rs stats ===");
     println!("Model: {}", engine.model.summary());
@@ -420,9 +501,17 @@ fn print_stats(engine: &ChatbotEngine, model_path: &Path, graph_path: &Path) {
         stats.edge_count
     );
     println!(
-        "Files: model={}, graph={}",
+        "Character: {} | Role: {} | Location: {} | Items: {}",
+        engine.character.name.as_deref().unwrap_or("(unnamed)"),
+        engine.character.role.as_deref().unwrap_or("(unset)"),
+        engine.character.location.as_deref().unwrap_or("(unknown)"),
+        engine.character.inventory.len()
+    );
+    println!(
+        "Files: model={}, graph={}, character={}",
         model_path.display(),
-        graph_path.display()
+        graph_path.display(),
+        char_path.display()
     );
 }
 
@@ -459,14 +548,15 @@ USAGE:
   graph-chat-rs [OPTIONS]
 
 OPTIONS:
-  --data-dir <dir>    Save directory for model.ckpt and graph.db (default: ./data)
+  --data-dir <dir>    Save directory for model.ckpt, graph.db, and character.sheet (default: ./data)
   --train <file>      Ingest a local lore file into model + world graph and save
+  --train-dir <dir>   Recursively ingest a Markdown/text lore pack directory and save
   --ask \"<prompt>\"    Send a single RP action/question, print GM reply, and save turn memory
-  --stats             Print local lore model and world graph memory statistics
+  --stats             Print local lore model, world graph, and character statistics
   --reset             Clear saved campaign state and re-initialize from built-in lore
   -h, --help          Show this help message and exit
 
-If no one-shot flag (--reset, --train, --ask, --stats) is given, starts an
+If no one-shot flag (--reset, --train, --train-dir, --ask, --stats) is given, starts an
 interactive roleplay REPL. Type /help inside the REPL for interactive commands."
     );
 }
@@ -476,14 +566,17 @@ fn print_repl_help() {
         "\
 Interactive roleplay & memory commands:
   /help             Show this command list
-  /stats            Show local lore model and world graph statistics
+  /stats            Show local lore model, world graph, and character statistics
+  /sheet            Display your persistent character sheet (stats, traits, gear, location)
+  /inventory        Display items currently in your pack (/inv alias supported)
   /graph [n]        Show a summary of up to n world graph nodes (default: {DEFAULT_GRAPH_LIMIT})
   /search <query>   Run spreading-activation recall over lore and story memory
   /teach <fact>     Store canon world lore or a note in graph memory + local model
-  /train <path>     Ingest a local lore pack (topic|text or blank-line paragraphs)
+  /train <path>     Ingest a local lore file (topic|text or blank-line paragraphs)
+  /train-dir <dir>  Recursively ingest a directory of .md/.txt lore packs
   /continue <seed>  Generate lore/story continuation from the local n-gram model
   /decay            Apply gentle memory weight decay (factor={DEFAULT_DECAY_FACTOR:.2})
-  /save             Persist model.ckpt and graph.db to the save directory
+  /save             Persist model.ckpt, graph.db, and character.sheet to the save directory
   /reset            Reset campaign state to the built-in pretrained lore corpus
   /quit, /exit      Save campaign state and exit"
     );

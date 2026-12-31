@@ -373,3 +373,390 @@ pub fn load_custom_corpus(path: &Path) -> io::Result<Vec<(String, String)>> {
     flush_para(&mut para, &mut out);
     Ok(out)
 }
+
+/// A structured lore pack entry extracted from a directory of Markdown or text files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoreEntry {
+    pub topic: String,
+    pub tags: Vec<String>,
+    pub text: String,
+    pub source: String,
+}
+
+/// Parses a Markdown lore file, mapping active `#` headings to `topic` and collecting
+/// heading words plus the file stem as `tags`. Skips fenced code blocks, HTML comments,
+/// and horizontal rules.
+pub fn load_markdown_lore(path: &Path) -> io::Result<Vec<LoreEntry>> {
+    let raw = fs::read_to_string(path)?;
+    let source = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lore.md".to_string());
+    let file_stem = path
+        .file_stem()
+        .map(|s| normalize_tag(&s.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut heading_stack: Vec<(usize, String)> = Vec::new();
+    let mut para: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut in_html_comment = false;
+    let mut out = Vec::new();
+
+    let flush = |para: &mut Vec<String>,
+                 stack: &[(usize, String)],
+                 stem: &str,
+                 src: &str,
+                 out: &mut Vec<LoreEntry>| {
+        if para.is_empty() {
+            return;
+        }
+        let text = para.join(" ").trim().to_string();
+        para.clear();
+        if text.is_empty() {
+            return;
+        }
+        let topic = stack
+            .last()
+            .map(|(_, h)| h.clone())
+            .filter(|h| !h.is_empty())
+            .or_else(|| (!stem.is_empty()).then(|| stem.to_string()))
+            .unwrap_or_else(|| "lore".to_string());
+        let mut tags = build_heading_tags(stack, stem);
+        let topic_tag = normalize_tag(&topic);
+        if !topic_tag.is_empty() && !tags.contains(&topic_tag) {
+            tags.push(topic_tag);
+        }
+        out.push(LoreEntry {
+            topic,
+            tags,
+            text,
+            source: src.to_string(),
+        });
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        if in_html_comment {
+            if trimmed.contains("-->") {
+                in_html_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            if !trimmed.contains("-->") {
+                in_html_comment = true;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            continue;
+        }
+
+        if is_horizontal_rule(trimmed) {
+            flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            continue;
+        }
+
+        if let Some((level, heading)) = parse_md_heading(trimmed) {
+            flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            while let Some((prev_level, _)) = heading_stack.last() {
+                if *prev_level >= level {
+                    heading_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            heading_stack.push((level, heading));
+            continue;
+        }
+
+        // Emit bullet items as individual lore entries so facts stay granular for retrieval.
+        if let Some(item) = strip_bullet_prefix(trimmed) {
+            flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            if !item.is_empty() {
+                para.push(item.to_string());
+                flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+            }
+            continue;
+        }
+
+        let cleaned = trimmed.trim_start_matches('>').trim();
+        if !cleaned.is_empty() {
+            para.push(cleaned.to_string());
+        }
+    }
+
+    flush(&mut para, &heading_stack, &file_stem, &source, &mut out);
+    Ok(out)
+}
+
+/// Recursively loads `.md`, `.markdown`, `.txt`, and `.lore` files from `dir`
+/// in deterministic path order (skipping hidden files/directories starting with `.`).
+pub fn load_lore_dir(dir: &Path) -> io::Result<Vec<LoreEntry>> {
+    if !dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("lore directory not found: {}", dir.display()),
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("lore path is not a directory: {}", dir.display()),
+        ));
+    }
+
+    let mut files = Vec::new();
+    collect_lore_files(dir, &mut files)?;
+    files.sort();
+
+    let mut out = Vec::new();
+    for file_path in files {
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+
+        match ext.as_str() {
+            "md" | "markdown" => {
+                let mut entries = load_markdown_lore(&file_path)?;
+                let rel = file_path
+                    .strip_prefix(dir)
+                    .unwrap_or(&file_path)
+                    .to_string_lossy()
+                    .to_string();
+                let parent_tag = file_path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(dir).ok())
+                    .and_then(|p| p.file_name())
+                    .map(|n| normalize_tag(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                for entry in &mut entries {
+                    entry.source = rel.clone();
+                    if !parent_tag.is_empty() && !entry.tags.contains(&parent_tag) {
+                        entry.tags.push(parent_tag.clone());
+                    }
+                }
+                out.extend(entries);
+            }
+            "txt" | "lore" => {
+                let entries = load_custom_corpus(&file_path)?;
+                let rel = file_path
+                    .strip_prefix(dir)
+                    .unwrap_or(&file_path)
+                    .to_string_lossy()
+                    .to_string();
+                let stem_tag = file_path
+                    .file_stem()
+                    .map(|n| normalize_tag(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                let parent_tag = file_path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(dir).ok())
+                    .and_then(|p| p.file_name())
+                    .map(|n| normalize_tag(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                for (topic, text) in entries {
+                    let mut tags = Vec::new();
+                    let t_norm = normalize_tag(&topic);
+                    if !t_norm.is_empty() {
+                        tags.push(t_norm);
+                    }
+                    if !stem_tag.is_empty() && !tags.contains(&stem_tag) {
+                        tags.push(stem_tag.clone());
+                    }
+                    if !parent_tag.is_empty() && !tags.contains(&parent_tag) {
+                        tags.push(parent_tag.clone());
+                    }
+                    out.push(LoreEntry {
+                        topic,
+                        tags,
+                        text,
+                        source: rel.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn collect_lore_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lore_files(&path, out)?;
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "md" | "markdown" | "txt" | "lore") {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_md_heading(line: &str) -> Option<(usize, String)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = line[hashes..].trim();
+    if rest.is_empty() || !line[hashes..].starts_with(char::is_whitespace) {
+        return None;
+    }
+    let cleaned = rest.trim_end_matches('#').trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some((hashes, cleaned))
+    }
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+}
+
+fn strip_bullet_prefix(trimmed: &str) -> Option<&str> {
+    for prefix in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn normalize_tag(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn build_heading_tags(stack: &[(usize, String)], file_stem: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    if !file_stem.is_empty() {
+        tags.push(file_stem.to_string());
+    }
+    for (_, heading) in stack {
+        for word in crate::tokenizer::content_tokens(heading) {
+            if !tags.contains(&word) {
+                tags.push(word);
+            }
+        }
+    }
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "graph_chat_rs_corpus_{}_{}_{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn load_markdown_lore_maps_headings_and_skips_fences() {
+        let dir = temp_dir("md");
+        let md_path = dir.join("world.md");
+        fs::write(
+            &md_path,
+            "# Elder Realm\n\n## Locations\n### Mossvale Keep\nMossvale Keep sits above silver waterfalls.\n\n- Guards wear blue cloaks.\n- A hidden tunnel leads beneath the well.\n\n```text\nignore this code fence\n```\n<!-- ignore comment -->\n---\n### Ashfen Marsh\nCold mist hangs over Ashfen Marsh.\n",
+        )
+        .expect("write md");
+
+        let entries = load_markdown_lore(&md_path).expect("load md");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].topic, "Mossvale Keep");
+        assert!(entries[0].tags.contains(&"locations".to_string()));
+        assert!(entries[0].tags.contains(&"mossvale".to_string()));
+        assert!(entries[0].text.contains("silver waterfalls"));
+        assert_eq!(entries[1].text, "Guards wear blue cloaks.");
+        assert_eq!(entries[3].topic, "Ashfen Marsh");
+        assert!(entries.iter().all(|e| !e.text.contains("code fence")));
+        assert!(entries.iter().all(|e| !e.text.contains("ignore comment")));
+    }
+
+    #[test]
+    fn load_lore_dir_recurses_deterministically() {
+        let dir = temp_dir("dir");
+        fs::create_dir_all(dir.join("regions")).expect("mkdir regions");
+        fs::create_dir_all(dir.join(".hidden")).expect("mkdir hidden");
+
+        fs::write(
+            dir.join("regions/citadel.md"),
+            "## Sunspire Citadel\nThe citadel mirrors dawn across the canyon.\n",
+        )
+        .expect("write citadel");
+        fs::write(
+            dir.join("npcs.txt"),
+            "# comment\nnpc|Sera trades star charts for stories.\n",
+        )
+        .expect("write npcs");
+        fs::write(dir.join(".hidden/skip.md"), "## Secret\nShould be skipped.\n")
+            .expect("write hidden");
+
+        let entries = load_lore_dir(&dir).expect("load dir");
+        let missing = load_lore_dir(&dir.join("does-not-exist"));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(missing.is_err());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].topic, "npc");
+        assert!(entries[1].tags.contains(&"regions".to_string()));
+        assert_eq!(entries[1].topic, "Sunspire Citadel");
+    }
+}

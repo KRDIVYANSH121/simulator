@@ -3,12 +3,16 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use crate::corpus::PretrainedEntry;
+use crate::corpus::{LoreEntry, PretrainedEntry};
+use crate::embeddings::{WordEmbeddings, DEFAULT_EMBEDDING_DIM};
 use crate::tokenizer::{
     content_tokens, extract_terms_and_bigrams, tokenize, tokenize_preserving_sentences,
+    BpeTokenizer,
 };
 
-const CHECKPOINT_HEADER: &str = "GRAPH_CHAT_MODEL\t1";
+const CHECKPOINT_HEADER_V1: &str = "GRAPH_CHAT_MODEL\t1";
+const CHECKPOINT_HEADER_V2: &str = "GRAPH_CHAT_MODEL\t2";
+const DEFAULT_BPE_MERGES: usize = 160;
 
 /// A document stored in the local pretrained retrieval model.
 #[derive(Debug, Clone)]
@@ -19,8 +23,9 @@ pub struct PretrainedDoc {
     pub tokens: Vec<String>,
 }
 
-/// Pure-Rust offline statistical model combining BM25/TF-IDF retrieval
-/// with a trigram-to-bigram backoff language generator.
+/// Pure-Rust offline statistical model combining hybrid BM25 + dense embedding
+/// retrieval, a deterministic BPE subword tokenizer, and a trigram-to-bigram
+/// backoff language generator.
 #[derive(Debug, Clone, Default)]
 pub struct LocalModel {
     docs: Vec<PretrainedDoc>,
@@ -29,17 +34,35 @@ pub struct LocalModel {
     bigrams: HashMap<String, HashMap<String, u64>>,
     trigrams: HashMap<String, HashMap<String, u64>>,
     vocab: HashSet<String>,
+    bpe: BpeTokenizer,
+    embeddings: WordEmbeddings,
+    checkpoint_version: u32,
     trained_docs: usize,
     avg_doc_len: f64,
 }
 
 impl LocalModel {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            checkpoint_version: 2,
+            ..Self::default()
+        }
     }
 
     pub fn docs(&self) -> &[PretrainedDoc] {
         &self.docs
+    }
+
+    pub fn bpe(&self) -> &BpeTokenizer {
+        &self.bpe
+    }
+
+    pub fn embeddings(&self) -> &WordEmbeddings {
+        &self.embeddings
+    }
+
+    pub fn checkpoint_version(&self) -> u32 {
+        self.checkpoint_version
     }
 
     pub fn train_from_entries(&mut self, entries: &[PretrainedEntry]) {
@@ -48,6 +71,22 @@ impl LocalModel {
             self.add_doc(entry.topic, tags, entry.text);
         }
         self.finalize_idf();
+        self.rebuild_semantic_indexes();
+    }
+
+    /// Batch-trains on structured Markdown/text lore pack entries and rebuilds
+    /// IDF, BPE subword merges, and dense local embeddings once.
+    pub fn train_from_lore_entries(&mut self, entries: &[LoreEntry]) {
+        for entry in entries {
+            let tags = if entry.tags.is_empty() {
+                vec![entry.topic.to_lowercase()]
+            } else {
+                entry.tags.clone()
+            };
+            self.add_doc(&entry.topic, tags, &entry.text);
+        }
+        self.finalize_idf();
+        self.rebuild_semantic_indexes();
     }
 
     pub fn train_from_text(&mut self, topic: &str, text: &str) {
@@ -63,6 +102,40 @@ impl LocalModel {
         let tags = vec![topic_clean.to_lowercase()];
         self.add_doc(topic_clean, tags, text_clean);
         self.finalize_idf();
+        self.rebuild_semantic_indexes();
+    }
+
+    /// Rebuilds the deterministic BPE subword tokenizer and dense PPMI-SVD
+    /// word embeddings from all documents currently stored in the model.
+    pub fn rebuild_semantic_indexes(&mut self) {
+        if self.docs.is_empty() {
+            self.bpe = BpeTokenizer::new();
+            self.embeddings = WordEmbeddings::new(DEFAULT_EMBEDDING_DIM);
+            return;
+        }
+
+        let bpe_texts: Vec<String> = self
+            .docs
+            .iter()
+            .map(|d| format!("{} {}", d.topic, d.text))
+            .collect();
+        self.bpe = BpeTokenizer::train(&bpe_texts, DEFAULT_BPE_MERGES);
+
+        let emb_docs: Vec<(Vec<String>, Vec<String>)> = self
+            .docs
+            .iter()
+            .map(|d| {
+                let mut tags = d.tags.clone();
+                for t in content_tokens(&d.topic) {
+                    if !tags.contains(&t) {
+                        tags.push(t);
+                    }
+                }
+                (d.tokens.clone(), tags)
+            })
+            .collect();
+        self.embeddings = WordEmbeddings::train_from_docs(&emb_docs, DEFAULT_EMBEDDING_DIM);
+        self.checkpoint_version = 2;
     }
 
     fn add_doc(&mut self, topic: &str, tags: Vec<String>, text: &str) {
@@ -125,8 +198,9 @@ impl LocalModel {
         self.trained_docs = self.docs.len();
     }
 
-    /// Scores documents against `query` using BM25-inspired TF-IDF plus topic/tag boosts
-    /// and bigram overlap, returning up to `top_k` results sorted descending by score.
+    /// Scores documents against `query` using hybrid BM25-inspired TF-IDF,
+    /// dense local embedding cosine similarity, topic/tag boosts, bigram overlap,
+    /// and light BPE subword overlap. Returns up to `top_k` results sorted descending.
     pub fn score_query(&self, query: &str, top_k: usize) -> Vec<(f64, &PretrainedDoc)> {
         if top_k == 0 || self.docs.is_empty() || query.trim().is_empty() {
             return Vec::new();
@@ -153,6 +227,21 @@ impl LocalModel {
             .into_iter()
             .filter(|t| t.contains('_'))
             .collect();
+        let q_emb = self.embeddings.embed_tokens(&unique_q_terms);
+        let q_bpe_stems: HashSet<String> = if !self.bpe.is_empty() {
+            unique_q_terms
+                .iter()
+                .flat_map(|t| self.bpe.encode_word(t))
+                .filter(|s| {
+                    s.trim_end_matches(crate::tokenizer::BPE_END_OF_WORD)
+                        .chars()
+                        .count()
+                        >= 4
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         let n = self.docs.len() as f64;
         let default_idf = (n + 1.0).ln() + 1.0;
@@ -169,13 +258,13 @@ impl LocalModel {
             }
             let dl = doc.tokens.len() as f64;
 
-            let mut score = 0.0_f64;
+            let mut lexical_score = 0.0_f64;
             for q in &unique_q_terms {
                 if let Some(&tf_raw) = tf_map.get(q.as_str()) {
                     let tf = tf_raw as f64;
                     let idf = self.idf.get(q).copied().unwrap_or(default_idf);
                     let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
-                    score += idf * (tf * (k1 + 1.0)) / denom.max(1e-9);
+                    lexical_score += idf * (tf * (k1 + 1.0)) / denom.max(1e-9);
                 }
             }
 
@@ -183,12 +272,14 @@ impl LocalModel {
             let topic_tokens = tokenize(&doc.topic);
             let mut topic_matches = 0usize;
             for tt in &topic_tokens {
-                if q_term_set.contains(tt.as_str()) || (topic_tokens.len() == 1 && q_raw_set.contains(tt)) {
+                if q_term_set.contains(tt.as_str())
+                    || (topic_tokens.len() == 1 && q_raw_set.contains(tt))
+                {
                     topic_matches += 1;
                 }
             }
             if topic_matches > 0 {
-                score += (topic_matches.min(2) as f64) * 1.1;
+                lexical_score += (topic_matches.min(2) as f64) * 1.1;
             }
 
             // Tag boost
@@ -204,7 +295,7 @@ impl LocalModel {
                     }
                 }
             }
-            score += tag_boost.min(2.4);
+            lexical_score += tag_boost.min(2.4);
 
             // Bigram overlap boost
             if !q_bigrams.is_empty() {
@@ -219,10 +310,56 @@ impl LocalModel {
                     }
                 }
                 if bg_matches > 0 {
-                    score += (bg_matches.min(4) as f64) * 0.75;
+                    lexical_score += (bg_matches.min(4) as f64) * 0.75;
                 }
             }
 
+            // Dense local embedding cosine similarity boost (for semantic recall).
+            // Require stronger cosine similarity and a non-trivial corpus when there is
+            // zero lexical overlap so unrelated documents do not pollute small corpora.
+            let mut emb_score = 0.0_f64;
+            if let Some(ref qv) = q_emb {
+                let mut doc_emb_tokens = doc.tokens.clone();
+                doc_emb_tokens.extend(doc.tags.iter().cloned());
+                if let Some(dv) = self.embeddings.embed_tokens(&doc_emb_tokens) {
+                    let sim = WordEmbeddings::cosine_vec(qv, &dv);
+                    if lexical_score > 0.0 && sim > 0.25 {
+                        emb_score = (sim - 0.25) * 2.4;
+                    } else if lexical_score == 0.0 && self.docs.len() >= 4 && sim > 0.5 {
+                        emb_score = (sim - 0.5) * 2.4;
+                    }
+                }
+            }
+
+            // Gentle BPE subword overlap boost (helps inflected forms like lanterns/lantern).
+            let mut bpe_score = 0.0_f64;
+            if lexical_score == 0.0 && !q_bpe_stems.is_empty() {
+                let mut matched_stems = 0usize;
+                let doc_bpe_stems: HashSet<String> = doc
+                    .tokens
+                    .iter()
+                    .flat_map(|t| self.bpe.encode_word(t))
+                    .filter(|s| {
+                        s.trim_end_matches(crate::tokenizer::BPE_END_OF_WORD)
+                            .chars()
+                            .count()
+                            >= 4
+                    })
+                    .collect();
+                for stem in &q_bpe_stems {
+                    if doc_bpe_stems.contains(stem) {
+                        matched_stems += 1;
+                    }
+                }
+                if matched_stems > 0 {
+                    let ratio = matched_stems as f64 / q_bpe_stems.len() as f64;
+                    if ratio >= 0.55 {
+                        bpe_score = ratio * 0.9;
+                    }
+                }
+            }
+
+            let score = lexical_score + emb_score + bpe_score;
             if score > 0.0 {
                 scored.push((score, idx, doc));
             }
@@ -305,7 +442,8 @@ impl LocalModel {
         out.join(" ")
     }
 
-    /// Saves the model state to a lossless escaped line-based text checkpoint.
+    /// Saves the model state to a lossless escaped line-based v2 text checkpoint,
+    /// including documents, tags, DF/vocab, n-grams, BPE merges, and dense embeddings.
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -315,7 +453,7 @@ impl LocalModel {
 
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);
-        writeln!(w, "{}", CHECKPOINT_HEADER)?;
+        writeln!(w, "{}", CHECKPOINT_HEADER_V2)?;
 
         for doc in &self.docs {
             writeln!(w, "DOC\t{}\t{}", escape_field(&doc.topic), escape_field(&doc.text))?;
@@ -373,10 +511,29 @@ impl LocalModel {
             }
         }
 
+        // Stage 2: deterministic BPE merge table and vocabulary.
+        for (a, b) in self.bpe.merges() {
+            writeln!(w, "BPE_MERGE\t{}\t{}", escape_field(a), escape_field(b))?;
+        }
+        for tok in self.bpe.vocab_sorted() {
+            writeln!(w, "BPE_VOCAB\t{}", escape_field(&tok))?;
+        }
+
+        // Stage 2: dense local word embeddings.
+        if !self.embeddings.is_empty() {
+            writeln!(w, "EMB_DIM\t{}", self.embeddings.dim())?;
+            for (term, vec) in self.embeddings.iter_sorted() {
+                let encoded: Vec<String> = vec.iter().map(|v| format!("{v:.6}")).collect();
+                writeln!(w, "EMB\t{}\t{}", escape_field(term), encoded.join(","))?;
+            }
+        }
+
         w.flush()
     }
 
     /// Loads a model checkpoint created by [`LocalModel::save_to_file`].
+    /// Supports both v2 checkpoints and legacy Stage 1 v1 checkpoints (automatically
+    /// rebuilding BPE merges and dense embeddings for v1 files).
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
@@ -385,14 +542,25 @@ impl LocalModel {
         let header = lines
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty model checkpoint"))??;
-        if header != CHECKPOINT_HEADER {
+        let file_version = if header == CHECKPOINT_HEADER_V2 {
+            2
+        } else if header == CHECKPOINT_HEADER_V1 {
+            1
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected model checkpoint header: {}", header),
             ));
-        }
+        };
 
         let mut model = LocalModel::new();
+        model.checkpoint_version = file_version;
+
+        let mut bpe_merges: Vec<(String, String)> = Vec::new();
+        let mut bpe_vocab: Vec<String> = Vec::new();
+        let mut emb_dim: usize = 0;
+        let mut saw_bpe = false;
+        let mut saw_emb = false;
 
         for (line_idx, line_res) in lines.enumerate() {
             let line = line_res?;
@@ -462,6 +630,44 @@ impl LocalModel {
                     let key = format!("{} {}", w1, w2);
                     model.trigrams.entry(key).or_default().insert(w3, count);
                 }
+                "BPE_MERGE" if file_version >= 2 && parts.len() == 3 => {
+                    saw_bpe = true;
+                    bpe_merges.push((unescape_field(parts[1])?, unescape_field(parts[2])?));
+                }
+                "BPE_VOCAB" if file_version >= 2 && parts.len() == 2 => {
+                    saw_bpe = true;
+                    bpe_vocab.push(unescape_field(parts[1])?);
+                }
+                "EMB_DIM" if file_version >= 2 && parts.len() == 2 => {
+                    emb_dim = parts[1].parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid EMB_DIM at line {}", line_no),
+                        )
+                    })?;
+                    model.embeddings = WordEmbeddings::new(emb_dim);
+                }
+                "EMB" if file_version >= 2 && parts.len() == 3 => {
+                    saw_emb = true;
+                    let term = unescape_field(parts[1])?;
+                    let mut vals = Vec::new();
+                    for piece in parts[2].split(',') {
+                        let v: f32 = piece.parse().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid embedding float at line {}", line_no),
+                            )
+                        })?;
+                        vals.push(v);
+                    }
+                    if emb_dim > 0 && vals.len() != emb_dim {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("embedding dimension mismatch at line {}", line_no),
+                        ));
+                    }
+                    model.embeddings.insert_vector(term, vals);
+                }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -473,6 +679,39 @@ impl LocalModel {
 
         model.trained_docs = model.docs.len();
         model.finalize_idf();
+
+        if saw_bpe {
+            model.bpe = BpeTokenizer::from_merges(bpe_merges, bpe_vocab);
+        }
+        if file_version == 1 || (!saw_bpe && !model.docs.is_empty()) || (!saw_emb && !model.docs.is_empty()) {
+            let saved_ver = model.checkpoint_version;
+            if !saw_bpe && !model.docs.is_empty() {
+                let bpe_texts: Vec<String> = model
+                    .docs
+                    .iter()
+                    .map(|d| format!("{} {}", d.topic, d.text))
+                    .collect();
+                model.bpe = BpeTokenizer::train(&bpe_texts, DEFAULT_BPE_MERGES);
+            }
+            if !saw_emb && !model.docs.is_empty() {
+                let emb_docs: Vec<(Vec<String>, Vec<String>)> = model
+                    .docs
+                    .iter()
+                    .map(|d| {
+                        let mut tags = d.tags.clone();
+                        for t in content_tokens(&d.topic) {
+                            if !tags.contains(&t) {
+                                tags.push(t);
+                            }
+                        }
+                        (d.tokens.clone(), tags)
+                    })
+                    .collect();
+                model.embeddings = WordEmbeddings::train_from_docs(&emb_docs, DEFAULT_EMBEDDING_DIM);
+            }
+            model.checkpoint_version = saved_ver;
+        }
+
         Ok(model)
     }
 
@@ -480,9 +719,13 @@ impl LocalModel {
         let bigram_edges: usize = self.bigrams.values().map(|m| m.len()).sum();
         let trigram_edges: usize = self.trigrams.values().map(|m| m.len()).sum();
         format!(
-            "LocalModel: {} docs | {} vocab | {} bigrams | {} trigrams",
+            "LocalModel v{}: {} docs | {} vocab | {} BPE merges | {}d emb ({} terms) | {} bigrams | {} trigrams",
+            self.checkpoint_version,
             self.trained_docs,
             self.vocab.len(),
+            self.bpe.merges().len(),
+            self.embeddings.dim(),
+            self.embeddings.vocab_size(),
             bigram_edges,
             trigram_edges
         )
@@ -634,5 +877,61 @@ mod tests {
             loaded.generate_continuation("ownership guarantees", 6, 7),
             model.generate_continuation("ownership guarantees", 6, 7)
         );
+        assert_eq!(loaded.checkpoint_version(), 2);
+        assert_eq!(loaded.bpe().merges(), model.bpe().merges());
+        assert_eq!(loaded.embeddings().vocab_size(), model.embeddings().vocab_size());
+    }
+
+    #[test]
+    fn loads_legacy_v1_checkpoint_and_rebuilds_semantic_indexes() {
+        let path = std::env::temp_dir().join(format!(
+            "graph_chat_rs_model_v1_{}.ckpt",
+            std::process::id()
+        ));
+        let v1_content = "\
+GRAPH_CHAT_MODEL\t1
+DOC\tlocation\tThe Lantern and Anchor Tavern glows with warm hearthlight.
+TAG\ttavern
+TAG\tlantern
+DOC\tnpc\tMara Voss is the innkeeper at the Lantern and Anchor Tavern.
+TAG\tinnkeeper
+TAG\ttavern
+DF\ttavern\t2
+DF\tlantern\t2
+DF\tinnkeeper\t1
+VOCAB\ttavern
+VOCAB\tlantern
+VOCAB\tinnkeeper
+BG\tthe\tlantern\t2
+";
+        fs::write(&path, v1_content).expect("write v1 checkpoint");
+        let loaded = LocalModel::load_from_file(&path).expect("v1 fallback load should succeed");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.checkpoint_version(), 1);
+        assert_eq!(loaded.docs().len(), 2);
+        assert!(!loaded.embeddings().is_empty());
+        assert!(loaded.embeddings().cosine_word("tavern", "innkeeper") > 0.0);
+        assert!(!loaded.score_query("mara tavern", 2).is_empty());
+        assert!(loaded.score_query("zqxjkwv florb", 2).is_empty());
+    }
+
+    #[test]
+    fn hybrid_scoring_uses_embeddings_and_bpe_without_matching_nonsense() {
+        let mut model = LocalModel::new();
+        model.train_from_entries(&default_corpus());
+
+        assert_eq!(model.checkpoint_version(), 2);
+        assert!(!model.bpe().merges().is_empty());
+        assert!(model.embeddings().vocab_size() > 100);
+
+        let hits = model.score_query("hearthlight innkeeper tavern", 3);
+        assert!(!hits.is_empty());
+        assert!(
+            hits[0].1.text.to_lowercase().contains("tavern"),
+            "expected tavern doc, got: {}",
+            hits[0].1.text
+        );
+        assert!(model.score_query("zqxjkwv florb", 3).is_empty());
     }
 }

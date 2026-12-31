@@ -24,10 +24,10 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
 
 ---
 
-## Stage 2 — Lore Packs, Subword Embeddings & Character Sheets *(Day 2)*
+## Stage 2 — Lore Packs, Subword Embeddings & Character Sheets *(Completed)*
 
 - **Goal:** Replace purely lexical matching with subword tokenization and dense local word embeddings, support multi-file Markdown lore packs, add structured player character sheets, and version checkpoints.
-- **Credit/Effort Tier:** Medium
+- **Credit/Effort Tier:** Medium (Done)
 - **Files to Touch:**
   - `src/tokenizer.rs` (deterministic BPE merge table trainer/encoder/decoder)
   - `src/embeddings.rs` *(new)* (pure-Rust Skip-gram / Word2Vec or co-occurrence dense vectors with cosine similarity)
@@ -42,6 +42,7 @@ This roadmap breaks **`graph-chat-rs`** — an offline, pure-Rust **text-based r
   - Markdown lore packs load recursively with section headings mapped to topics.
   - Player `/sheet` and `/inventory` persist across restarts and reflect auto-extracted RP actions (`i pick up X`, `i am a X`).
   - Checkpoint loader reads both v1 (Stage 1) and v2 files without losing state; unit tests pass.
+- **Status:** Complete (41/41 unit tests passing, pure Rust `std`, v2 checkpoints with v1 fallback, release build clean).
 - **Copy-Paste Prompt for Day 2:**
   > We are starting **Stage 2** of `/home/antigravity/KRDIVYANSH121/simulator` (see `ROADMAP.md`). Keep pure Rust `std` only with zero external crates and zero external APIs. This is a text-based roleplay simulator powered by graph memory. Implement: (1) a deterministic BPE subword tokenizer in `src/tokenizer.rs`, (2) pure-Rust dense embeddings in `src/embeddings.rs` trained on the local lore corpus, (3) recursive Markdown/text lore pack loading in `src/corpus.rs` using headings as topics, (4) a persistent player character sheet (`src/character.rs`) tracking name, role, stats, traits, inventory, and current location, (5) v2 checkpoint versioning (with v1 fallback) and hybrid BM25 + embedding scoring in `src/model.rs`, and (6) `--train-dir`, `/train-dir`, `/sheet`, and `/inventory` in `src/main.rs`. Add unit tests and verify with `cargo test`.
 

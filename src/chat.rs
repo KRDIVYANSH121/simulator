@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-use crate::corpus::{default_corpus, load_custom_corpus};
+use crate::character::CharacterSheet;
+use crate::corpus::{default_corpus, load_custom_corpus, load_lore_dir};
 use crate::memory::{EdgeKind, KnowledgeGraph, NodeKind};
 use crate::model::LocalModel;
 use crate::tokenizer::{content_tokens, cosine_tf_similarity, jaccard_similarity, tokenize};
@@ -20,10 +21,12 @@ pub struct ChatResponse {
 }
 
 /// Hybrid offline roleplay simulator and narrator combining a local BM25/TF-IDF +
-/// n-gram model with a persistent spreading-activation knowledge graph.
+/// dense embedding + n-gram model with a persistent spreading-activation knowledge
+/// graph and player character sheet.
 pub struct ChatbotEngine {
     pub model: LocalModel,
     pub graph: KnowledgeGraph,
+    pub character: CharacterSheet,
     pub last_turn_id: Option<u64>,
     pub turn_counter: u64,
 }
@@ -45,6 +48,7 @@ impl ChatbotEngine {
         Self {
             model,
             graph,
+            character: CharacterSheet::new(),
             last_turn_id: None,
             turn_counter: 0,
         }
@@ -185,9 +189,47 @@ impl ChatbotEngine {
         Ok(entries.len())
     }
 
+    /// Recursively loads Markdown and text lore packs from `dir`, batch-trains the local
+    /// model (rebuilding IDF, BPE merges, and dense embeddings), and indexes all facts into
+    /// the world graph.
+    pub fn ingest_dir(&mut self, dir: &Path) -> io::Result<usize> {
+        let entries = load_lore_dir(dir)?;
+        if !entries.is_empty() {
+            self.model.train_from_lore_entries(&entries);
+            for entry in &entries {
+                let topic_id = self.graph.add_node(
+                    NodeKind::Topic,
+                    &entry.topic,
+                    &format!("Topic: {}", entry.topic),
+                    1.5,
+                    entry.tags.clone(),
+                );
+                let mut fact_tags = entry.tags.clone();
+                if !fact_tags.iter().any(|t| t.eq_ignore_ascii_case(&entry.topic)) {
+                    fact_tags.push(entry.topic.clone());
+                }
+                let fact_id = self.graph.record_fact(&entry.text, fact_tags);
+                self.graph.add_edge(fact_id, topic_id, EdgeKind::PartOf, 1.0);
+            }
+        }
+        Ok(entries.len())
+    }
+
     pub fn save_state(&self, model_path: &Path, graph_path: &Path) -> io::Result<()> {
         self.model.save_to_file(model_path)?;
         self.graph.save_to_file(graph_path)?;
+        Ok(())
+    }
+
+    /// Saves the local model (v2 checkpoint), world graph, and character sheet.
+    pub fn save_all(
+        &self,
+        model_path: &Path,
+        graph_path: &Path,
+        character_path: &Path,
+    ) -> io::Result<()> {
+        self.save_state(model_path, graph_path)?;
+        self.character.save_to_file(character_path)?;
         Ok(())
     }
 
@@ -199,10 +241,48 @@ impl ChatbotEngine {
                 LocalModel::load_from_file(model_path),
                 KnowledgeGraph::load_from_file(graph_path),
             ) {
-                return Self::new(model, graph);
+                let mut engine = Self::new(model, graph);
+                engine.hydrate_character_from_graph();
+                return engine;
             }
         }
         Self::from_builtin()
+    }
+
+    /// Loads model (v2 or legacy v1), world graph, and character sheet (hydrating
+    /// character state from graph memory when upgrading from a Stage 1 save directory).
+    pub fn load_or_init_all(
+        model_path: &Path,
+        graph_path: &Path,
+        character_path: &Path,
+    ) -> Self {
+        let mut engine = Self::load_or_init(model_path, graph_path);
+        if character_path.exists() {
+            if let Ok(sheet) = CharacterSheet::load_from_file(character_path) {
+                engine.character = sheet;
+                return engine;
+            }
+        }
+        engine.hydrate_character_from_graph();
+        engine
+    }
+
+    fn hydrate_character_from_graph(&mut self) {
+        if !self.character.is_empty() {
+            return;
+        }
+        if let Some((name, _)) = self.find_user_name(u64::MAX) {
+            self.character.set_name(&name);
+        }
+        if let Some((role, _)) = self.find_user_class(u64::MAX) {
+            self.character.set_role(&role);
+        }
+        if let Some((loc, _)) = self.find_last_location(u64::MAX) {
+            self.character.set_location(&loc);
+        }
+        for (item, _) in self.find_inventory_items(u64::MAX) {
+            self.character.add_item(&item);
+        }
     }
 
     fn handle_direct_intent(
@@ -340,25 +420,55 @@ impl ChatbotEngine {
                 | "character sheet"
                 | "who am i playing"
         ) {
-            let name_opt = self.find_user_name(user_turn_id);
-            let class_opt = self.find_user_class(user_turn_id);
-            let loc_opt = self.find_last_location(user_turn_id);
+            if cleaned == "character sheet" && !self.character.is_empty() {
+                return Some(ChatResponse {
+                    reply: self.character.format_sheet(),
+                    sources: vec!["character:sheet".to_string()],
+                    graph_hits: 0,
+                    confidence: 0.96,
+                    mode: "memory-recall",
+                });
+            }
+            let name_opt = self
+                .find_user_name(user_turn_id)
+                .map(|(n, id)| (n, Some(id)))
+                .or_else(|| self.character.name.clone().map(|n| (n, None)));
+            let class_opt = self
+                .find_user_class(user_turn_id)
+                .map(|(c, id)| (c, Some(id)))
+                .or_else(|| self.character.role.clone().map(|c| (c, None)));
+            let loc_opt = self
+                .find_last_location(user_turn_id)
+                .map(|(l, id)| (l, Some(id)))
+                .or_else(|| self.character.location.clone().map(|l| (l, None)));
             let mut bits = Vec::new();
             let mut sources = Vec::new();
-            if let Some((n, id)) = name_opt {
+            if let Some((n, id_opt)) = name_opt {
                 bits.push(format!("Name: {}", n));
-                sources.push(format!("graph:fact#{}", id));
-                derived_ids.push(id);
+                if let Some(id) = id_opt {
+                    sources.push(format!("graph:fact#{}", id));
+                    derived_ids.push(id);
+                } else {
+                    sources.push("character:sheet".to_string());
+                }
             }
-            if let Some((c, id)) = class_opt {
+            if let Some((c, id_opt)) = class_opt {
                 bits.push(format!("Role/Class: {}", c));
-                sources.push(format!("graph:fact#{}", id));
-                derived_ids.push(id);
+                if let Some(id) = id_opt {
+                    sources.push(format!("graph:fact#{}", id));
+                    derived_ids.push(id);
+                } else if !sources.iter().any(|s| s == "character:sheet") {
+                    sources.push("character:sheet".to_string());
+                }
             }
-            if let Some((l, id)) = loc_opt {
+            if let Some((l, id_opt)) = loc_opt {
                 bits.push(format!("Last location: {}", l));
-                sources.push(format!("graph:fact#{}", id));
-                derived_ids.push(id);
+                if let Some(id) = id_opt {
+                    sources.push(format!("graph:fact#{}", id));
+                    derived_ids.push(id);
+                } else if !sources.iter().any(|s| s == "character:sheet") {
+                    sources.push("character:sheet".to_string());
+                }
             }
             if !bits.is_empty() {
                 return Some(ChatResponse {
@@ -413,6 +523,26 @@ impl ChatbotEngine {
                 || cleaned.starts_with("check")
                 || cleaned.starts_with("list")));
         if is_inventory_query {
+            if !self.character.inventory.is_empty() {
+                let names: Vec<String> = self
+                    .character
+                    .inventory
+                    .iter()
+                    .map(|item| format!("- {}", item))
+                    .collect();
+                let mut sources = vec!["character:sheet".to_string()];
+                for (_, id) in self.find_inventory_items(user_turn_id) {
+                    sources.push(format!("graph:fact#{}", id));
+                    derived_ids.push(id);
+                }
+                return Some(ChatResponse {
+                    reply: format!("You check your pack and find:\n{}", names.join("\n")),
+                    sources,
+                    graph_hits: derived_ids.len(),
+                    confidence: 0.94,
+                    mode: "memory-recall",
+                });
+            }
             let items = self.find_inventory_items(user_turn_id);
             if !items.is_empty() {
                 let mut names = Vec::new();
@@ -515,6 +645,8 @@ impl ChatbotEngine {
                             ],
                             user_turn_id,
                         );
+                        self.character.set_name(&clean_name);
+                        self.character.set_role(&clean_role);
                         derived_ids.push(name_id);
                         derived_ids.push(role_id);
                         return Some(ChatResponse {
@@ -542,6 +674,7 @@ impl ChatbotEngine {
                         vec!["user-memory".to_string(), "name".to_string(), "character".to_string()],
                         user_turn_id,
                     );
+                    self.character.set_name(&clean_name);
                     derived_ids.push(fid);
                     return Some(ChatResponse {
                         reply: format!(
@@ -580,6 +713,7 @@ impl ChatbotEngine {
                         vec!["user-memory".to_string(), "character".to_string(), "class".to_string()],
                         user_turn_id,
                     );
+                    self.character.set_role(&clean_role);
                     derived_ids.push(fid);
                     return Some(ChatResponse {
                         reply: format!(
@@ -656,6 +790,7 @@ impl ChatbotEngine {
                         vec!["item".to_string(), "inventory".to_string()],
                     );
                     self.graph.add_edge(fid, eid, EdgeKind::Mentions, 1.3);
+                    self.character.add_item(&clean_item);
                     derived_ids.push(fid);
                     derived_ids.push(eid);
 
@@ -690,6 +825,7 @@ impl ChatbotEngine {
                         vec!["user-memory".to_string(), "inventory".to_string()],
                         user_turn_id,
                     );
+                    self.character.remove_item(&clean_item);
                     derived_ids.push(fid);
                     return Some(ChatResponse {
                         reply: format!(
@@ -737,6 +873,7 @@ impl ChatbotEngine {
                         vec!["location".to_string()],
                     );
                     self.graph.add_edge(fid, eid, EdgeKind::Mentions, 1.3);
+                    self.character.set_location(&clean_place);
                     derived_ids.push(fid);
                     derived_ids.push(eid);
 
@@ -1741,6 +1878,66 @@ mod tests {
         let resp = loaded.respond("What is the obsidian vault passcode?");
         assert!(
             resp.reply.to_lowercase().contains("amethyst"),
+            "unexpected reply: {}",
+            resp.reply
+        );
+    }
+
+    #[test]
+    fn character_sheet_syncs_and_persists_across_reload() {
+        let mut engine = ChatbotEngine::from_builtin();
+        engine.respond("My name is Lira and I am a ranger");
+        engine.respond("I enter the Lantern and Anchor Tavern");
+        engine.respond("I pick up a brass lantern");
+        engine.respond("I pick up a silver ring");
+        engine.respond("I drop the silver ring");
+
+        assert_eq!(engine.character.name.as_deref(), Some("Lira"));
+        assert_eq!(engine.character.role.as_deref(), Some("ranger"));
+        assert_eq!(engine.character.location.as_deref(), Some("the Lantern and Anchor Tavern"));
+        assert_eq!(engine.character.inventory.len(), 1);
+        assert!(engine.character.inventory[0].to_lowercase().contains("brass lantern"));
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("graph_chat_rs_char_eng_{}", pid));
+        let model_path = dir.join("model.ckpt");
+        let graph_path = dir.join("graph.db");
+        let char_path = dir.join("character.sheet");
+
+        engine
+            .save_all(&model_path, &graph_path, &char_path)
+            .expect("save_all should succeed");
+
+        let mut loaded = ChatbotEngine::load_or_init_all(&model_path, &graph_path, &char_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.character, engine.character);
+        let sheet_resp = loaded.respond("character sheet");
+        assert!(sheet_resp.reply.contains("Lira"));
+        assert!(sheet_resp.reply.contains("ranger"));
+        assert!(sheet_resp.reply.contains("brass lantern"));
+    }
+
+    #[test]
+    fn ingest_dir_loads_markdown_lore_pack() {
+        let pid = std::process::id();
+        let lore_dir = std::env::temp_dir().join(format!("graph_chat_rs_lore_pack_{}", pid));
+        let _ = std::fs::remove_dir_all(&lore_dir);
+        std::fs::create_dir_all(lore_dir.join("kingdom")).expect("create lore dir");
+        std::fs::write(
+            lore_dir.join("kingdom/moonhaven.md"),
+            "# Moonhaven\n## Moonhaven Gate\nThe Moonhaven Gate is forged from pale star-iron that sings in winter storms.\n",
+        )
+        .expect("write markdown lore");
+
+        let mut engine = ChatbotEngine::from_builtin();
+        let count = engine.ingest_dir(&lore_dir).expect("ingest_dir should succeed");
+        let _ = std::fs::remove_dir_all(&lore_dir);
+
+        assert_eq!(count, 1);
+        let resp = engine.respond("Tell me about the Moonhaven Gate");
+        assert!(
+            resp.reply.to_lowercase().contains("star-iron"),
             "unexpected reply: {}",
             resp.reply
         );
