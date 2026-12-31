@@ -3,10 +3,11 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use graph_chat_rs::chat::{ChatResponse, ChatbotEngine};
 use graph_chat_rs::rules::SceneState;
+use graph_chat_rs::transformer::{TrainConfig, TransformerConfig};
 use graph_chat_rs::webfetch::WebMode;
 use graph_chat_rs::{eval, slots, web};
 
@@ -16,6 +17,11 @@ const GRAPH_FILENAME: &str = "graph.db";
 const CHARACTER_FILENAME: &str = "character.sheet";
 const RANKER_FILENAME: &str = "ranker.model";
 const NOVEL_FILENAME: &str = "novel.meta";
+const DEFAULT_LM_PATH: &str = "models/gm_mini_gpt.bin";
+const DEFAULT_RP_CORPUS_PATH: &str = "training/rp_corpus.txt";
+const DEFAULT_LM_STEPS: usize = 3000;
+const DEFAULT_LM_GEN_CHARS: usize = 260;
+const DEFAULT_LM_TEMP: f32 = 0.55;
 const DEFAULT_GRAPH_LIMIT: usize = 12;
 const DEFAULT_SEARCH_HOPS: usize = 2;
 const DEFAULT_SEARCH_TOP_K: usize = 10;
@@ -32,6 +38,13 @@ struct CliOptions {
     novel_file: Option<PathBuf>,
     web_auto: bool,
     ask_query: Option<String>,
+    train_lm: bool,
+    train_lm_file: Option<PathBuf>,
+    lm_path: PathBuf,
+    lm_steps: usize,
+    lm_gen: Option<String>,
+    lm_temp: f32,
+    lm_chars: usize,
     show_stats: bool,
     run_eval: bool,
     serve_port: Option<u16>,
@@ -50,10 +63,15 @@ struct CampaignPaths {
     char_path: PathBuf,
     ranker_path: PathBuf,
     novel_path: PathBuf,
+    lm_path: PathBuf,
 }
 
 impl CampaignPaths {
-    fn from_base_and_slot(base_data_dir: PathBuf, slot: Option<&str>) -> Result<Self, String> {
+    fn from_base_and_slot(
+        base_data_dir: PathBuf,
+        slot: Option<&str>,
+        lm_path: PathBuf,
+    ) -> Result<Self, String> {
         let (active_slot, active_dir) = match slot {
             Some(raw) => {
                 let clean = slots::validate_slot_name(raw)?;
@@ -71,6 +89,7 @@ impl CampaignPaths {
             ranker_path: active_dir.join(RANKER_FILENAME),
             novel_path: active_dir.join(NOVEL_FILENAME),
             active_dir,
+            lm_path,
         })
     }
 
@@ -128,6 +147,10 @@ fn main() {
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions {
         data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+        lm_path: PathBuf::from(DEFAULT_LM_PATH),
+        lm_steps: DEFAULT_LM_STEPS,
+        lm_temp: DEFAULT_LM_TEMP,
+        lm_chars: DEFAULT_LM_GEN_CHARS,
         ..CliOptions::default()
     };
 
@@ -266,6 +289,87 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 opts.ask_query = Some(value.to_string());
             }
+            "--train-lm" => {
+                opts.train_lm = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        opts.train_lm_file = Some(PathBuf::from(next));
+                        i += 1;
+                    }
+                }
+            }
+            other if other.starts_with("--train-lm=") => {
+                let value = &other["--train-lm=".len()..];
+                if value.is_empty() {
+                    return Err("file path for --train-lm cannot be empty".to_string());
+                }
+                opts.train_lm = true;
+                opts.train_lm_file = Some(PathBuf::from(value));
+            }
+            "--lm-steps" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing integer for --lm-steps".to_string())?;
+                opts.lm_steps = parse_positive_usize(value, "--lm-steps")?;
+                i += 1;
+            }
+            other if other.starts_with("--lm-steps=") => {
+                opts.lm_steps = parse_positive_usize(&other["--lm-steps=".len()..], "--lm-steps")?;
+            }
+            "--lm-chars" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing integer for --lm-chars".to_string())?;
+                opts.lm_chars = parse_positive_usize(value, "--lm-chars")?;
+                i += 1;
+            }
+            other if other.starts_with("--lm-chars=") => {
+                opts.lm_chars = parse_positive_usize(&other["--lm-chars=".len()..], "--lm-chars")?;
+            }
+            "--lm-temp" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing float for --lm-temp".to_string())?;
+                opts.lm_temp = parse_temp(value)?;
+                i += 1;
+            }
+            other if other.starts_with("--lm-temp=") => {
+                opts.lm_temp = parse_temp(&other["--lm-temp=".len()..])?;
+            }
+            "--lm-path" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing file path for --lm-path".to_string())?;
+                if value.is_empty() {
+                    return Err("file path for --lm-path cannot be empty".to_string());
+                }
+                opts.lm_path = PathBuf::from(value);
+                i += 1;
+            }
+            other if other.starts_with("--lm-path=") => {
+                let value = &other["--lm-path=".len()..];
+                if value.is_empty() {
+                    return Err("file path for --lm-path cannot be empty".to_string());
+                }
+                opts.lm_path = PathBuf::from(value);
+            }
+            "--lm-gen" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing prompt text for --lm-gen".to_string())?;
+                if value.trim().is_empty() {
+                    return Err("prompt text for --lm-gen cannot be empty".to_string());
+                }
+                opts.lm_gen = Some(value.clone());
+                i += 1;
+            }
+            other if other.starts_with("--lm-gen=") => {
+                let value = &other["--lm-gen=".len()..];
+                if value.trim().is_empty() {
+                    return Err("prompt text for --lm-gen cannot be empty".to_string());
+                }
+                opts.lm_gen = Some(value.to_string());
+            }
             unknown => {
                 return Err(format!("unknown argument: {unknown}"));
             }
@@ -274,6 +378,26 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     }
 
     Ok(opts)
+}
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid integer \"{raw}\" for {flag}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be a positive integer"));
+    }
+    Ok(val)
+}
+
+fn parse_temp(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid temperature \"{raw}\" for --lm-temp"))?;
+    if !val.is_finite() || val < 0.05 || val > 2.5 {
+        return Err("--lm-temp must be between 0.05 and 2.5".to_string());
+    }
+    Ok(val)
 }
 
 fn parse_port(raw: &str) -> Result<u16, String> {
@@ -297,6 +421,8 @@ fn run(opts: CliOptions) -> Result<(), String> {
         && opts.train_dir.is_none()
         && opts.novel_file.is_none()
         && opts.ask_query.is_none()
+        && !opts.train_lm
+        && opts.lm_gen.is_none()
         && !opts.show_stats
         && !opts.compact
         && opts.serve_port.is_none()
@@ -306,12 +432,18 @@ fn run(opts: CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut paths = CampaignPaths::from_base_and_slot(opts.data_dir, opts.slot.as_deref())?;
+    let mut paths = CampaignPaths::from_base_and_slot(
+        opts.data_dir,
+        opts.slot.as_deref(),
+        opts.lm_path.clone(),
+    )?;
 
     let one_shot = opts.reset
         || opts.train_file.is_some()
         || opts.train_dir.is_some()
         || opts.ask_query.is_some()
+        || opts.train_lm
+        || opts.lm_gen.is_some()
         || opts.show_stats
         || opts.run_eval
         || opts.compact
@@ -336,8 +468,90 @@ fn run(opts: CliOptions) -> Result<(), String> {
         eng
     };
 
+    if !opts.train_lm {
+        let _ = engine.load_lm(&paths.lm_path);
+    }
+
     if opts.web_auto {
         engine.web_mode = WebMode::Auto;
+    }
+
+    if opts.train_lm {
+        let extra = if let Some(ref custom_path) = opts.train_lm_file {
+            fs::read_to_string(custom_path)
+                .map_err(|e| format!("failed to read LM corpus {}: {e}", custom_path.display()))?
+        } else if Path::new(DEFAULT_RP_CORPUS_PATH).is_file() {
+            fs::read_to_string(DEFAULT_RP_CORPUS_PATH).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let cfg = TransformerConfig::default_rp(0);
+        let tcfg = TrainConfig {
+            steps: opts.lm_steps,
+            log_every: (opts.lm_steps / 10).max(50),
+            ..TrainConfig::default()
+        };
+        println!(
+            "Training MiniGpt causal Transformer ({} steps, batch={}, ctx={}, d_model={}, {}L/{}H/ff={})...",
+            tcfg.steps, tcfg.batch_size, cfg.ctx_len, cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.d_ff
+        );
+        let started = Instant::now();
+        let (report, corpus_bytes) = engine.train_lm(&extra, cfg, &tcfg, 2026_1231);
+        let elapsed = started.elapsed().as_secs_f32();
+        engine
+            .save_lm(&paths.lm_path)
+            .map_err(|e| format!("failed to save LM checkpoint {}: {e}", paths.lm_path.display()))?;
+        let ckpt_bytes = file_size_or_zero(&paths.lm_path);
+        println!(
+            "Training complete in {:.2}s! Corpus: {} B | Params: {} | Loss: {:.4} -> {:.4} | Val: {:.4} (ppl {:.1})",
+            elapsed,
+            corpus_bytes,
+            report.param_count,
+            report.initial_loss,
+            report.final_loss,
+            report.val_loss,
+            report.perplexity
+        );
+        println!(
+            "Saved checksummed checkpoint: {} ({} B)",
+            paths.lm_path.display(),
+            ckpt_bytes
+        );
+        if opts.lm_gen.is_none() {
+            println!("--- Sample generations ---");
+            for (i, p) in [
+                "I step inside the tavern and look around.",
+                "I ask the scholar about the Cipher Key.",
+                "I sneak toward the alley behind the tavern.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if let Some(reply) = engine.generate_lm_reply(p, opts.lm_chars, 1001 + i as u64 * 17) {
+                    println!("Player: {p}\nGM: {reply}\n");
+                }
+            }
+        }
+    }
+
+    if let Some(ref prompt) = opts.lm_gen {
+        let Some(ref lm) = engine.lm else {
+            return Err(format!(
+                "no MiniGpt checkpoint found at {}. Train one first with --train-lm.",
+                paths.lm_path.display()
+            ));
+        };
+        let seed = make_seed(prompt, 7);
+        let formatted = if prompt.trim().contains("GM:") || prompt.trim().starts_with("Player:") {
+            prompt.trim().to_string()
+        } else {
+            format!("Player: {}\nGM:", prompt.trim())
+        };
+        let mut raw = lm.generate(&formatted, opts.lm_chars, opts.lm_temp, 8, seed);
+        if let Some(idx) = raw.find("\nPlayer:") {
+            raw.truncate(idx);
+        }
+        println!("gm-lm> {}", raw.trim());
     }
 
     if let Some(novel_path) = opts.novel_file.as_deref() {
@@ -640,6 +854,7 @@ fn handle_command(
                     loaded.load_stage4(&r);
                     loaded.load_novel(&n);
                     loaded.web_mode = engine.web_mode;
+                    loaded.lm = engine.lm.take();
                     *engine = loaded;
                     paths.switch_to_slot(clean.clone(), dir);
                     let st = engine.graph.stats();
@@ -918,6 +1133,82 @@ fn handle_command(
                 println!("{continuation}");
             }
         }
+        "/lm" => {
+            if engine.lm.is_none() {
+                println!(
+                    "No MiniGpt checkpoint loaded (expected at {}). Train one with /train-lm [steps] or --train-lm.",
+                    paths.lm_path.display()
+                );
+                return Ok(false);
+            }
+            if rest.is_empty() {
+                println!("Usage: /lm <player action or story prompt>");
+                return Ok(false);
+            }
+            *step_counter = step_counter.wrapping_add(1);
+            let rng_seed = make_seed(rest, *step_counter);
+            if let Some(reply) = engine.generate_lm_reply(rest, DEFAULT_LM_GEN_CHARS, rng_seed) {
+                println!("gm-lm> {reply}");
+            } else {
+                println!("(MiniGpt produced an empty reply.)");
+            }
+        }
+        "/lm-stats" => {
+            if let Some(ref lm) = engine.lm {
+                println!("{}", lm.summary());
+                println!(
+                    "Checkpoint: {} ({} B)",
+                    paths.lm_path.display(),
+                    file_size_or_zero(&paths.lm_path)
+                );
+            } else {
+                println!(
+                    "No MiniGpt checkpoint loaded (expected at {}). Train one with --train-lm or /train-lm [steps].",
+                    paths.lm_path.display()
+                );
+            }
+        }
+        "/train-lm" => {
+            let steps = if rest.is_empty() {
+                400usize
+            } else {
+                match rest.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        println!("Usage: /train-lm [positive-steps]");
+                        return Ok(false);
+                    }
+                }
+            };
+            let extra = if Path::new(DEFAULT_RP_CORPUS_PATH).is_file() {
+                fs::read_to_string(DEFAULT_RP_CORPUS_PATH).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let tcfg = TrainConfig {
+                steps,
+                log_every: (steps / 4).max(50),
+                ..TrainConfig::default()
+            };
+            println!("Training/fine-tuning MiniGpt for {steps} steps...");
+            let started = Instant::now();
+            let (report, corpus_bytes) = engine.finetune_lm(&extra, &tcfg);
+            let elapsed = started.elapsed().as_secs_f32();
+            engine
+                .save_lm(&paths.lm_path)
+                .map_err(|e| format!("failed to save LM checkpoint: {e}"))?;
+            println!(
+                "Done in {:.2}s (corpus {} B, {} params): loss {:.4} -> {:.4}, val {:.4} (ppl {:.1}). Saved to {}.",
+                elapsed,
+                corpus_bytes,
+                report.param_count,
+                report.initial_loss,
+                report.final_loss,
+                report.val_loss,
+                report.perplexity,
+                paths.lm_path.display()
+            );
+        }
         "/decay" => {
             engine.graph.apply_decay(DEFAULT_DECAY_FACTOR, DEFAULT_MIN_WEIGHT);
             println!(
@@ -980,6 +1271,11 @@ fn print_stats(engine: &ChatbotEngine, paths: &CampaignPaths) {
     println!("=== graph-chat-rs stats ===");
     println!("Target: {}", paths.display_label());
     println!("Model: {}", engine.model.summary());
+    if let Some(ref lm) = engine.lm {
+        println!("Neural LM: {} ({} B)", lm.summary(), file_size_or_zero(&paths.lm_path));
+    } else {
+        println!("Neural LM: not loaded (train with --train-lm)");
+    }
     if let Some(ref novel) = engine.novel {
         println!("{}", novel.format_summary());
     }
@@ -1007,7 +1303,7 @@ fn print_stats(engine: &ChatbotEngine, paths: &CampaignPaths) {
         engine.ranker.stats_summary()
     );
     println!(
-        "Files: model={} ({} B), graph={} ({} B), character={} ({} B), ranker={} ({} B), novel={} ({} B)",
+        "Files: model={} ({} B), graph={} ({} B), character={} ({} B), ranker={} ({} B), novel={} ({} B), lm={} ({} B)",
         paths.model_path.display(),
         file_size_or_zero(&paths.model_path),
         paths.graph_path.display(),
@@ -1017,7 +1313,9 @@ fn print_stats(engine: &ChatbotEngine, paths: &CampaignPaths) {
         paths.ranker_path.display(),
         file_size_or_zero(&paths.ranker_path),
         paths.novel_path.display(),
-        file_size_or_zero(&paths.novel_path)
+        file_size_or_zero(&paths.novel_path),
+        paths.lm_path.display(),
+        file_size_or_zero(&paths.lm_path)
     );
 }
 
@@ -1048,7 +1346,7 @@ fn make_seed(text: &str, counter: u64) -> u64 {
 fn print_cli_help() {
     println!(
         "\
-graph-chat-rs — Offline-first Rust roleplay simulator with graph memory & optional web grounding
+graph-chat-rs — Offline-first Rust roleplay simulator with graph memory, MiniGpt LM & optional web grounding
 
 USAGE:
   graph-chat-rs [OPTIONS]
@@ -1060,15 +1358,21 @@ OPTIONS:
   --web               Enable automatic web lookup (Wikipedia / public URLs) on low confidence
   --train <file>      Ingest a local lore file into model + world graph and save
   --train-dir <dir>   Recursively ingest a Markdown/text lore pack directory and save
+  --train-lm [file]   Train a from-scratch pure-Rust MiniGpt Transformer (default: training/rp_corpus.txt + lore)
+  --lm-steps <n>      Number of AdamW training steps for --train-lm (default: {DEFAULT_LM_STEPS})
+  --lm-path <file>    Path to save/load MiniGpt checkpoint (default: {DEFAULT_LM_PATH})
+  --lm-gen \"<p>\"      Generate a GM reply from the trained MiniGpt Transformer checkpoint
+  --lm-temp <f>       Sampling temperature for --lm-gen (0.05..=2.5, default: {DEFAULT_LM_TEMP})
+  --lm-chars <n>      Max characters to generate for --lm-gen (default: {DEFAULT_LM_GEN_CHARS})
   --ask \"<prompt>\"    Send a single RP action/question, print GM reply, and save turn memory
   --eval              Run the offline roleplay & graph-recall benchmark suite and exit
   --serve [port]      Serve the localhost-only Roleplay Studio UI & graph viewer (default: 7878)
   --compact           Re-save checkpoints in compact checksummed format and print size delta
-  --stats             Print local lore model, world graph, character, scene, web, and ranker stats
+  --stats             Print local lore model, MiniGpt LM, world graph, character, scene, web, and ranker stats
   --reset             Clear saved campaign state and re-initialize from built-in lore
   -h, --help          Show this help message and exit
 
-If no one-shot flag (--reset, --train, --train-dir, --ask, --eval, --serve, --compact, --stats)
+If no one-shot flag (--reset, --train, --train-dir, --train-lm, --lm-gen, --ask, --eval, --serve, --compact, --stats)
 is given, starts an interactive roleplay REPL. Type /help inside the REPL for commands."
     );
 }
@@ -1078,7 +1382,7 @@ fn print_repl_help() {
         "\
 Interactive roleplay & memory commands:
   /help             Show this command list
-  /stats            Show local lore model, world graph, character, scene, web, and ranker stats
+  /stats            Show local lore model, MiniGpt LM, world graph, character, scene, web, and ranker stats
   /novel [file]     Import any .txt/.md novel (auto-creates slot) or show active novel summary
   /novel-char <n>   Switch active POV character in the loaded novel
   /chapter [n]      List chapters or jump to starting chapter n
@@ -1107,6 +1411,9 @@ Interactive roleplay & memory commands:
   /train <path>     Ingest a local lore file (topic|text or blank-line paragraphs)
   /train-dir <dir>  Recursively ingest a directory of .md/.txt lore packs
   /continue <seed>  Generate lore/story continuation from the local n-gram model
+  /lm <prompt>      Generate a GM reply from the trained MiniGpt Transformer
+  /lm-stats         Show MiniGpt Transformer architecture, loss, perplexity, and checkpoint path
+  /train-lm [steps] Fine-tune MiniGpt locally on RP corpus + active novel (default: 400 steps)
   /decay            Apply gentle memory weight decay (factor={DEFAULT_DECAY_FACTOR:.2})
   /save             Persist model, graph, character sheet, ranker, and novel index to active target
   /reset            Reset active campaign state to the built-in pretrained lore corpus

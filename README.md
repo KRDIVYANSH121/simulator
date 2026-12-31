@@ -44,7 +44,8 @@ flowchart LR
 | `src/web.rs` | 5 | Localhost-only `std::net::TcpListener` server (`127.0.0.1`) powering the interactive **Gemini-inspired Roleplay Studio UI** (live Story Chat, auto-growing composer, feedback thumbs, multi-hop `Why?` traces, scene selector, dice roller, Character Sheet, Quests/NPCs/Contradictions, Save Slots, light/dark theme, and live World Graph Canvas explorer) with zero external assets |
 | `src/novel.rs` | 6 | Any-novel ingestion (`.txt`/`.md`), chapter/character/dialogue-quote/location/mood extraction, `novel.meta` persistence, and pure-Rust situation-aware generative narrator |
 | `src/webfetch.rs` | 6 | Optional zero-dependency web grounding via system `curl` (Wikipedia search & direct public URL fetch) with SSRF guards, timeouts, HTML/JSON extraction, and offline graph caching |
-| `src/main.rs` | 1–6 | Zero-dependency CLI argument parser and interactive roleplay REPL |
+| `src/transformer.rs` | 7 | Pure-Rust from-scratch causal Transformer LM (`MiniGpt`, 3L/4H/`d_model=64`/`d_ff=128`/`ctx_len=64`, ~109K params) with pre-norm `RMSNorm`, `SiLU` FFN, weight-tied embeddings/LM head, analytical backprop, AdamW + cosine LR decay, top-k/temperature sampling, and FNV-1a checksummed binary checkpoints (`models/gm_mini_gpt.bin`) |
+| `src/main.rs` | 1–7 | Zero-dependency CLI argument parser and interactive roleplay REPL |
 
 ---
 
@@ -53,7 +54,7 @@ flowchart LR
 Requires Rust 1.65+ (edition 2021). Zero external crates.
 
 ```bash
-# Run unit tests (67 tests across all modules)
+# Run unit tests (69 tests across all modules)
 cargo test
 
 # Build optimized release binary
@@ -61,6 +62,10 @@ cargo build --release
 
 # Run the offline RP & graph-recall benchmark
 ./target/release/graph-chat-rs --eval
+
+# Train or query the from-scratch pure-Rust MiniGpt Transformer
+./target/release/graph-chat-rs --train-lm --lm-steps 3000
+./target/release/graph-chat-rs --lm-gen "I step inside the tavern and look around."
 ```
 
 ---
@@ -75,11 +80,17 @@ cargo build --release
 | `--web` | Enable automatic web lookup (Wikipedia / public URLs) when local graph confidence is low |
 | `--train <file>` | Ingest a local lore file (`topic\|text` or blank-line paragraphs) and save |
 | `--train-dir <dir>` | Recursively ingest a `.md`/`.txt` lore pack directory (rebuilds BPE & embeddings) and save |
+| `--train-lm [file]` | Train a fresh pure-Rust `MiniGpt` causal Transformer (default: `training/rp_corpus.txt` + built-in lore) |
+| `--lm-steps <n>` | Number of AdamW training steps for `--train-lm` (default: `3000`) |
+| `--lm-path <file>` | Path to save/load the `MiniGpt` checkpoint (default: `models/gm_mini_gpt.bin`) |
+| `--lm-gen "<prompt>"` | Generate a GM reply from the trained `MiniGpt` Transformer checkpoint |
+| `--lm-temp <f>` | Sampling temperature for `--lm-gen` (`0.05..=2.5`, default: `0.55`) |
+| `--lm-chars <n>` | Max characters to generate for `--lm-gen` (default: `260`) |
 | `--ask "<prompt>"` | Send a single RP action/question, print GM reply + provenance, and save turn memory |
 | `--eval` | Run the offline roleplay & graph-recall benchmark suite and exit |
 | `--serve [port]` | Serve the localhost-only Gemini-inspired Roleplay Studio UI & world-graph viewer on `127.0.0.1:<port>` (default: `7878`) |
 | `--compact` | Re-save `model.ckpt` (v3 compact) and `graph.db` (v2 compact) with FNV-1a checksums and print byte delta |
-| `--stats` | Display active target, model, world graph, character, scene, reranker, and file byte counts |
+| `--stats` | Display active target, model, `MiniGpt` LM, world graph, character, scene, reranker, and file byte counts |
 | `--reset` | Delete active target's saved state and re-initialize from the built-in lore corpus |
 | `-h`, `--help` | Show CLI usage information |
 
@@ -113,7 +124,7 @@ When no one-shot flag is supplied, `graph-chat-rs` launches the interactive role
 | Command | Description |
 | --- | --- |
 | `/help` | List all interactive commands |
-| `/stats` | Show target, model, graph, character, scene, reranker, and file sizes |
+| `/stats` | Show target, model, `MiniGpt` LM, graph, character, scene, reranker, and file sizes |
 | `/sheet` | Show persistent character sheet (name, role, stats, traits, gear, location) |
 | `/inventory`, `/inv` | Show items carried in your pack |
 | `/quests` | List active quests and rumors from the world graph |
@@ -137,6 +148,9 @@ When no one-shot flag is supplied, `graph-chat-rs` launches the interactive role
 | `/train <path>` | Ingest a local lore file |
 | `/train-dir <dir>` | Recursively ingest a `.md`/`.txt` lore pack directory |
 | `/continue <seed>` | Generate lore/story continuation from the local n-gram model |
+| `/lm <prompt>` | Generate a GM reply from the trained `MiniGpt` causal Transformer |
+| `/lm-stats` | Show `MiniGpt` architecture, loss, perplexity, and checkpoint path |
+| `/train-lm [steps]` | Fine-tune `MiniGpt` locally on `training/rp_corpus.txt` + lore (+ active novel chapters, default: `400` steps) |
 | `/decay` | Apply gentle memory weight decay (`factor=0.95`, `min_weight=0.10`) |
 | `/save` | Persist model, graph, character sheet, and ranker to the active target |
 | `/reset` | Reset active campaign state to the built-in lore corpus |
@@ -146,7 +160,7 @@ When no one-shot flag is supplied, `graph-chat-rs` launches the interactive role
 
 ## Checkpoints & Integrity
 
-Each campaign target (default `./data` or `./data/saves/<slot>/`) stores four plain-text, human-inspectable files:
+Each campaign target (default `./data` or `./data/saves/<slot>/`) stores plain-text, human-inspectable files, plus the optional neural Transformer checkpoint in `models/`:
 
 | File | Format | Notes |
 | --- | --- | --- |
@@ -154,8 +168,18 @@ Each campaign target (default `./data` or `./data/saves/<slot>/`) stores four pl
 | `graph.db` | `GRAPH_CHAT_MEMORY\t2\tCOMPACT` | Compact node/edge codes, `=` content dedup when matching label, omitted default `reinf=1`, trailing 64-bit FNV-1a `CHECKSUM` (backward-compatible loader for v1) |
 | `character.sheet` | Key-value text | Player name, role, location, stats, traits, inventory, HP/stamina |
 | `ranker.model` | `GRAPH_CHAT_RANKER\t1` | Serialized `6 -> 8 -> 1` MLP weights, feedback counts, and last BCE loss |
+| `models/gm_mini_gpt.bin` | `GCHATLM1` binary | Pre-trained 3L/4H/`d_model=64`/`d_ff=128`/`ctx_len=64` `MiniGpt` Transformer (`108,992` params, `436,120 B`) with trailing 64-bit FNV-1a checksum |
 
-Any byte modification inside a checksummed `model.ckpt` (v3) or `graph.db` (v2) is rejected at load time with a checksum mismatch error.
+Any byte modification inside a checksummed `model.ckpt` (v3), `graph.db` (v2), or `models/gm_mini_gpt.bin` (`GCHATLM1`) is rejected at load time with a checksum mismatch error.
+
+### Pre-trained `MiniGpt` Training Summary
+
+Trained from scratch in pure Rust (`--release`, zero external crates) on the built-in world lore corpus + `training/rp_corpus.txt` (`26,759 B`):
+
+- **Architecture:** 3 Transformer blocks, 4 attention heads, `d_model=64`, `d_ff=128`, `ctx_len=64`, pre-norm `RMSNorm`, `SiLU` FFN, weight-tied token embeddings & LM head (`108,992` parameters)
+- **Optimizer:** AdamW (`lr=4.5e-3 → 4e-4` cosine decay, 100-step warmup, `weight_decay=0.01`, grad clip `1.0`), `3,000` steps × batch `4` in `79.24s`
+- **Metrics:** Train EMA loss `4.9373 → 1.3479` (batch low `0.9729`), held-out RP validation loss `1.9632` (perplexity `7.1`)
+- **Artifact:** `models/gm_mini_gpt.bin` (`436,120 B`, FNV-1a checksummed)
 
 ---
 

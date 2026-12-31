@@ -10,5 +10,6 @@ pub mod ranker;
 pub mod rules;
 pub mod slots;
 pub mod tokenizer;
+pub mod transformer;
 pub mod web;
 pub mod webfetch;

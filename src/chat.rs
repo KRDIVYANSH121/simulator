@@ -10,6 +10,7 @@ use crate::novel::NovelIndex;
 use crate::ranker::{MlpReranker, FEATURE_COUNT};
 use crate::rules::SceneEngine;
 use crate::tokenizer::{content_tokens, cosine_tf_similarity, jaccard_similarity, tokenize};
+use crate::transformer::{MiniGpt, TrainConfig, TrainReport, TransformerConfig};
 use crate::webfetch::{self, WebMode, WebSnippet};
 
 const FALLBACK_MARKER: &str = "strong match in my offline";
@@ -35,6 +36,7 @@ pub struct ChatbotEngine {
     pub rules: SceneEngine,
     pub ranker: MlpReranker,
     pub novel: Option<NovelIndex>,
+    pub lm: Option<MiniGpt>,
     pub web_mode: WebMode,
     pub last_explanation: Vec<String>,
     pub last_candidate_features: Option<[f64; FEATURE_COUNT]>,
@@ -67,6 +69,7 @@ impl ChatbotEngine {
             rules: SceneEngine::default(),
             ranker: MlpReranker::new(),
             novel: None,
+            lm: None,
             web_mode: WebMode::OnDemand,
             last_explanation: Vec::new(),
             last_candidate_features: None,
@@ -652,6 +655,111 @@ impl ChatbotEngine {
                 self.novel = Some(index);
             }
         }
+    }
+
+    /// Loads a checksummed `MiniGpt` causal Transformer checkpoint if present and valid.
+    pub fn load_lm(&mut self, path: &Path) -> bool {
+        if path.is_file() {
+            if let Ok(lm) = MiniGpt::load_from_file(path) {
+                self.lm = Some(lm);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Saves the active `MiniGpt` checkpoint if loaded.
+    pub fn save_lm(&self, path: &Path) -> io::Result<()> {
+        if let Some(ref lm) = self.lm {
+            lm.save_to_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Combines built-in world lore formatted as `Player: ... / GM: ...` exchanges
+    /// with an external RP dialogue corpus so validation measures RP generation quality.
+    pub fn build_lm_corpus(&self, extra_corpus: &str) -> String {
+        let mut out = String::new();
+        for entry in default_corpus() {
+            let topic = entry.topic.replace('_', " ");
+            out.push_str(&format!(
+                "Player: Tell me about {topic}.\nGM: {}\n\n",
+                entry.text.trim()
+            ));
+        }
+        let extra = extra_corpus.trim();
+        if !extra.is_empty() {
+            out.push_str(extra);
+            out.push_str("\n\n");
+        }
+        out
+    }
+
+    /// Initializes a fresh `MiniGpt` Transformer from the combined RP corpus and trains it.
+    pub fn train_lm(
+        &mut self,
+        extra_corpus: &str,
+        cfg: TransformerConfig,
+        tcfg: &TrainConfig,
+        seed: u64,
+    ) -> (TrainReport, usize) {
+        let corpus = self.build_lm_corpus(extra_corpus);
+        let corpus_bytes = corpus.len();
+        let mut model = MiniGpt::from_corpus(&corpus, cfg, seed);
+        let report = model.train(&corpus, tcfg);
+        self.lm = Some(model);
+        (report, corpus_bytes)
+    }
+
+    /// Fine-tunes the loaded `MiniGpt` Transformer on additional RP/novel text (or initializes
+    /// a fresh default-config model if none is loaded yet).
+    pub fn finetune_lm(&mut self, extra_corpus: &str, tcfg: &TrainConfig) -> (TrainReport, usize) {
+        let corpus = if let Some(ref novel) = self.novel {
+            let mut buf = self.build_lm_corpus(extra_corpus);
+            for ch in &novel.chapters {
+                if !ch.summary.trim().is_empty() {
+                    buf.push_str(&format!(
+                        "Player: What happens in {}?\nGM: {}\n\n",
+                        ch.title.trim(),
+                        ch.summary.trim()
+                    ));
+                }
+            }
+            buf
+        } else {
+            self.build_lm_corpus(extra_corpus)
+        };
+        let corpus_bytes = corpus.len();
+        if let Some(ref mut lm) = self.lm {
+            let report = lm.train(&corpus, tcfg);
+            (report, corpus_bytes)
+        } else {
+            let cfg = TransformerConfig::default_rp(0);
+            let mut model = MiniGpt::from_corpus(&corpus, cfg, tcfg.seed ^ 0xa5a5);
+            let report = model.train(&corpus, tcfg);
+            self.lm = Some(model);
+            (report, corpus_bytes)
+        }
+    }
+
+    /// Generates an autoregressively sampled GM reply from the loaded `MiniGpt` Transformer.
+    pub fn generate_lm_reply(&self, prompt: &str, max_chars: usize, seed: u64) -> Option<String> {
+        let lm = self.lm.as_ref()?;
+        let trimmed = prompt.trim();
+        let formatted = if trimmed.contains("GM:") {
+            trimmed.to_string()
+        } else if trimmed.starts_with("Player:") {
+            format!("{trimmed}\nGM:")
+        } else {
+            format!("Player: {trimmed}\nGM:")
+        };
+        let mut raw = lm.generate(&formatted, max_chars, 0.55, 8, seed);
+        if let Some(idx) = raw.find("\nPlayer:") {
+            raw.truncate(idx);
+        } else if let Some(idx) = raw.find("Player:") {
+            raw.truncate(idx);
+        }
+        Some(raw.trim().to_string())
     }
 
     pub fn save_state(&self, model_path: &Path, graph_path: &Path) -> io::Result<()> {
